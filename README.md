@@ -152,7 +152,7 @@ Run this single, unified code block in your Windows command prompt (`cmd`) to do
 ```bash
 # 1. Clone the repository and enter the project folder
 git clone https://github.com/Sagnikganguly2006/V.E.C.T.O.R.-AI-Assistant.git
-cd VECTOR
+cd V.E.C.T.O.R.-AI-Assistant
 
 # 2. Install all hardware wrappers, audio streaming drivers, and AI SDK packages
 pip install google-genai groq psutil pyautogui pyperclip screen-brightness-control AppOpener yfinance requests sounddevice pillow ddgs youtube_transcript_api selenium python-dotenv pywhatkit pynput
