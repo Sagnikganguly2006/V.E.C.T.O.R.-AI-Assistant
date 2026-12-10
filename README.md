@@ -151,7 +151,7 @@ Run this single, unified code block in your Windows command prompt (`cmd`) to do
 
 ```bash
 # 1. Clone the repository and enter the project folder
-git clone [https://github.com/your-username/VECTOR.git](https://github.com/your-username/VECTOR.git)
+git clone https://github.com/Sagnikganguly2006/V.E.C.T.O.R.-AI-Assistant.git
 cd VECTOR
 
 # 2. Install all hardware wrappers, audio streaming drivers, and AI SDK packages
