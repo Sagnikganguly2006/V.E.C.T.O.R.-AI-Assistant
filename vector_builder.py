@@ -1,6 +1,8 @@
 import os
 import re
 import sys
+import tempfile
+import threading
 import subprocess
 from dotenv import load_dotenv
 from google import genai
@@ -15,15 +17,16 @@ class VectorBuilder:
         self.senses = senses_module
         self.desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
         self.last_generated_file = None
+        self._build_lock = threading.Lock()
 
         self.gemini_key = os.getenv("GEMINI_API_KEY")
         self.groq_key = os.getenv("GROQ_API_KEY")
 
-        # 25s timeout for medium-thinking code; 45s timeout for high-thinking blueprints
+        # 30s timeout for medium-thinking code; 45s timeout for high-thinking blueprints
         self.code_gemini_client = (
             genai.Client(
                 api_key=self.gemini_key,
-                http_options=types.HttpOptions(timeout=25000),
+                http_options=types.HttpOptions(timeout=30000),
             )
             if self.gemini_key
             else None
@@ -56,10 +59,36 @@ class VectorBuilder:
         text = re.sub(r"\n?```$", "", text)
         return text.strip()
 
+    def _derive_smart_filename(self, instruction, ext, custom_name=""):
+        """Builds a clean, descriptive snake_case filename instead of overwriting vector_generated."""
+        generic_names = {"vector_generated", "generated", "script", "code", "program", "file", "test"}
+
+        if custom_name and custom_name.strip():
+            base = os.path.splitext(os.path.basename(custom_name.strip()))[0]
+            clean_base = re.sub(r"[^a-zA-Z0-9_]+", "_", base).strip("_").lower()
+            if clean_base and clean_base not in generic_names:
+                return f"{clean_base}{ext}"
+
+        stop_words = {
+            "write", "create", "make", "build", "generate", "develop", "code",
+            "a", "an", "the", "python", "c", "cpp", "javascript", "js", "html",
+            "script", "program", "file", "application", "app", "tool", "function",
+            "to", "for", "of", "in", "on", "with", "using", "that", "which",
+            "please", "can", "you", "me", "give", "print", "show", "calculate",
+        }
+        words = re.findall(r"[a-zA-Z0-9]+", instruction.lower())
+        keywords = [w for w in words if w not in stop_words and len(w) > 1]
+
+        if not keywords:
+            keywords = [w for w in words if len(w) > 1]
+
+        slug = "_".join(keywords[:4]) if keywords else "vector_script"
+        return f"{slug}{ext}"
+
     def _validate_python(self, code_text):
         """Checks that generated Python code has valid, complete syntax before saving."""
         try:
-            compile(code_text, "vector_generated.py", "exec")
+            compile(code_text, "vector_script.py", "exec")
             return True, None
         except SyntaxError as e:
             return False, f"Line {e.lineno}: {e.msg}"
@@ -74,6 +103,32 @@ class VectorBuilder:
         except Exception as e:
             print(f"[Save Error]: {e}")
             return None
+
+    def _ensure_runner_helper(self):
+        """Writes a clean multi-line Python runner script in Temp so CMD never hits -c syntax errors."""
+        helper_path = os.path.join(tempfile.gettempdir(), "_vector_script_runner.py")
+        helper_code = (
+            "import os\n"
+            "import sys\n"
+            "import runpy\n"
+            "import traceback\n\n"
+            "target = sys.argv[1]\n"
+            "err_log = sys.argv[2]\n"
+            "try:\n"
+            "    if os.path.exists(err_log):\n"
+            "        os.remove(err_log)\n"
+            "    runpy.run_path(target, run_name='__main__')\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "except Exception:\n"
+            "    tb = traceback.format_exc()\n"
+            "    print(tb)\n"
+            "    with open(err_log, 'w', encoding='utf-8') as f:\n"
+            "        f.write(tb)\n"
+        )
+        with open(helper_path, "w", encoding="utf-8") as f:
+            f.write(helper_code)
+        return helper_path
 
     def _call_groq_model(self, model_name, prompt, reasoning_effort, max_tokens=4096):
         """Calls a Groq reasoning model with clean-output flags and returns (content, finish_reason)."""
@@ -189,47 +244,110 @@ class VectorBuilder:
 
         return None, last_error
 
-    def build_code(self, language, file_extension, instruction):
-        """Generates verified working code: gemini-3.8-flash -> qwen3.8-27b -> gpt-oss-120b (medium)."""
-        ext = file_extension if file_extension.startswith(".") else f".{file_extension}"
-        filename = f"vector_generated{ext}"
-        is_python = ext.lower() == ".py"
+    def build_code(self, language, file_extension, instruction, filename=""):
+        """Generates verified working code with an automatic descriptive filename."""
+        with self._build_lock:
+            ext = file_extension if file_extension.startswith(".") else f".{file_extension}"
+            smart_filename = self._derive_smart_filename(instruction, ext, filename)
+            is_python = ext.lower() == ".py"
+
+            if self.senses:
+                self.senses.speak(f"Routing to Gemini 3.8 Flash. Building {smart_filename}...")
+
+            prompt = (
+                f"You are V.E.C.T.O.R., an elite AI software engineer.\n"
+                f"Write a complete, clean, working script in {language} for: {instruction}\n"
+                f"RULES:\n"
+                f"- Keep the code concise, well-structured, and completely finished (under 150 lines unless strictly needed).\n"
+                f"- Use only standard built-in libraries when possible so it runs immediately without extra installs.\n"
+                f"- Output ONLY raw code with zero explanations or conversational text."
+            )
+
+            raw_code, engine_used = self._generate_text(
+                prompt,
+                gemini_models=self.code_gemini_models,
+                thinking_level="MEDIUM",
+                use_deep_client=False,
+                validate_python=is_python,
+            )
+            if not raw_code:
+                return f"Coding engines failed to produce valid code: {engine_used}"
+
+            final_code = self.clean_output(raw_code)
+
+            saved_path = self.save_to_desktop(smart_filename, final_code)
+            if saved_path:
+                self.last_generated_file = saved_path
+                if self.senses:
+                    self.senses.speak(f"Development complete, Boss. {smart_filename} is saved to your desktop.")
+                return f"Successfully generated, syntax-verified, and saved {language} code to {saved_path} using {engine_used}."
+
+            return "I encountered an error while trying to save the file to your desktop."
+
+    def _repair_code(self, target_path, error_traceback):
+        """Reads a crashed script and its traceback, repairs the code, and overwrites the file."""
+        file_label = os.path.basename(target_path)
+        ext = os.path.splitext(target_path)[1].lower()
+        is_python = ext == ".py"
+
+        try:
+            with open(target_path, "r", encoding="utf-8") as f:
+                broken_code = f.read()
+        except Exception as e:
+            return False, f"Could not read broken file: {e}"
 
         if self.senses:
-            self.senses.speak(f"Routing to Gemini 3.8 Flash. Initiating {language} development...")
+            self.senses.speak(f"Crash detected in {file_label}. Auto-repairing code now...")
 
-        prompt = (
-            f"You are V.E.C.T.O.R., an elite AI software engineer.\n"
-            f"Write a complete, clean, working script in {language} for: {instruction}\n"
-            f"RULES:\n"
-            f"- Keep the code concise, well-structured, and completely finished (under 150 lines unless strictly needed).\n"
-            f"- Use only standard built-in libraries when possible so it runs immediately without extra installs.\n"
-            f"- Output ONLY raw code with zero explanations or conversational text."
+        repair_prompt = (
+            f"You are V.E.C.T.O.R., an elite debugging engineer.\n"
+            f"The following script ({file_label}) crashed with this error:\n\n"
+            f"ERROR TRACEBACK:\n{error_traceback}\n\n"
+            f"BROKEN CODE:\n{broken_code}\n\n"
+            f"Fix the bug completely while keeping all intended functionality intact.\n"
+            f"CRITICAL RULE: Output ONLY the complete fixed raw code with zero explanations."
         )
 
-        raw_code, engine_used = self._generate_text(
-            prompt,
+        raw_fixed, engine_used = self._generate_text(
+            repair_prompt,
             gemini_models=self.code_gemini_models,
             thinking_level="MEDIUM",
             use_deep_client=False,
             validate_python=is_python,
         )
-        if not raw_code:
-            return f"Coding engines failed to produce valid code: {engine_used}"
+        if not raw_fixed:
+            return False, f"Auto-repair failed: {engine_used}"
 
-        final_code = self.clean_output(raw_code)
+        fixed_code = self.clean_output(raw_fixed)
+        try:
+            with open(target_path, "w", encoding="utf-8") as f:
+                f.write(fixed_code)
+            return True, engine_used
+        except Exception as e:
+            return False, f"Failed to write repaired file: {e}"
 
-        saved_path = self.save_to_desktop(filename, final_code)
-        if saved_path:
-            self.last_generated_file = saved_path
-            if self.senses:
-                self.senses.speak(f"Development complete, Boss. {filename} passed checks and is saved to your desktop.")
-            return f"Successfully generated, syntax-verified, and saved {language} code to {saved_path} using {engine_used}."
+    def _find_latest_desktop_script(self):
+        """Finds the most recently modified script on the Desktop if no filename was specified."""
+        valid_exts = {".py", ".c", ".cpp", ".js", ".bat"}
+        candidates = []
+        try:
+            for entry in os.scandir(self.desktop_path):
+                if entry.is_file() and os.path.splitext(entry.name)[1].lower() in valid_exts:
+                    candidates.append((entry.stat().st_mtime, entry.path))
+        except Exception:
+            return None
 
-        return "I encountered an error while trying to save the file to your desktop."
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        return candidates[0][1]
 
     def run_code(self, filename=""):
-        """Runs a generated script directly in a new interactive Windows Command Prompt window."""
+        """Runs a script, auto-fixing startup or logged runtime crashes before re-launching."""
+        # Wait if build_code is currently writing the file
+        with self._build_lock:
+            pass
+
         target_path = None
 
         if filename and filename.strip():
@@ -240,47 +358,136 @@ class VectorBuilder:
                 candidate = os.path.join(self.desktop_path, os.path.basename(clean_name))
                 if os.path.isfile(candidate):
                     target_path = candidate
-
-        if not target_path and self.last_generated_file and os.path.isfile(self.last_generated_file):
-            target_path = self.last_generated_file
-
-        if not target_path:
-            default_py = os.path.join(self.desktop_path, "vector_generated.py")
-            if os.path.isfile(default_py):
-                target_path = default_py
+                else:
+                    return f"Could not find '{os.path.basename(clean_name)}' on your Desktop."
+        else:
+            if self.last_generated_file and os.path.isfile(self.last_generated_file):
+                target_path = self.last_generated_file
+            else:
+                target_path = self._find_latest_desktop_script()
 
         if not target_path:
             return "Could not find a generated script on your Desktop to run."
 
+        self.last_generated_file = target_path
         ext = os.path.splitext(target_path)[1].lower()
         work_dir = os.path.dirname(target_path)
         file_label = os.path.basename(target_path)
+        err_log_path = os.path.join(tempfile.gettempdir(), f"{file_label}.err.log")
+        repair_notes = []
+
+        # 1. Check if a previous interactive run left behind a crash log
+        if os.path.isfile(err_log_path):
+            try:
+                with open(err_log_path, "r", encoding="utf-8") as ef:
+                    logged_error = ef.read().strip()
+                os.remove(err_log_path)
+            except Exception:
+                logged_error = ""
+
+            if logged_error:
+                repaired, info = self._repair_code(target_path, logged_error)
+                if repaired:
+                    repair_notes.append(f"Auto-repaired previous runtime crash using {info}.")
+                else:
+                    return f"Detected previous crash in {file_label}, and {info}"
+
+        # 2. Fast pre-flight crash test (2.0s) for Python scripts without closing stdin
+        if ext == ".py":
+            for attempt in range(2):
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        [sys.executable, target_path],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        cwd=work_dir,
+                    )
+                    _, stderr_out = proc.communicate(timeout=2.0)
+                    err_text = (stderr_out or "").strip()
+                    if proc.returncode != 0 and err_text and "EOFError" not in err_text:
+                        repaired, info = self._repair_code(target_path, err_text)
+                        if repaired:
+                            repair_notes.append(f"Auto-fixed runtime error (attempt {attempt + 1}) using {info}.")
+                            continue
+                        return f"{file_label} crashed on startup and auto-fix failed: {info}"
+                    break
+                except subprocess.TimeoutExpired:
+                    # Script is running normally and waiting for user input()
+                    if proc:
+                        proc.kill()
+                        proc.communicate()
+                    break
+                except Exception:
+                    if proc:
+                        proc.kill()
+                    break
 
         if self.senses:
             self.senses.speak(f"Launching {file_label} in a new terminal window...")
 
         try:
             if ext == ".py":
-                cmd = f'cmd.exe /k ""{sys.executable}" "{target_path}""'
-                subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                runner_path = self._ensure_runner_helper()
+                cmd = f'cmd.exe /k ""{sys.executable}" "{runner_path}" "{target_path}" "{err_log_path}""'
+                subprocess.Popen(
+                    cmd,
+                    cwd=work_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
             elif ext == ".c":
                 exe_path = os.path.splitext(target_path)[0] + ".exe"
-                cmd = f'cmd.exe /k "gcc "{target_path}" -o "{exe_path}" && "{exe_path}""'
-                subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                compile_res = subprocess.run(
+                    ["gcc", target_path, "-o", exe_path],
+                    capture_output=True,
+                    text=True,
+                    cwd=work_dir,
+                )
+                if compile_res.returncode != 0 and compile_res.stderr.strip():
+                    repaired, info = self._repair_code(target_path, compile_res.stderr.strip())
+                    if repaired:
+                        repair_notes.append(f"Auto-fixed C compiler error using {info}.")
+                subprocess.Popen(
+                    f'cmd.exe /k "gcc "{target_path}" -o "{exe_path}" && "{exe_path}""',
+                    cwd=work_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
             elif ext == ".cpp":
                 exe_path = os.path.splitext(target_path)[0] + ".exe"
-                cmd = f'cmd.exe /k "g++ "{target_path}" -o "{exe_path}" && "{exe_path}""'
-                subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                compile_res = subprocess.run(
+                    ["g++", target_path, "-o", exe_path],
+                    capture_output=True,
+                    text=True,
+                    cwd=work_dir,
+                )
+                if compile_res.returncode != 0 and compile_res.stderr.strip():
+                    repaired, info = self._repair_code(target_path, compile_res.stderr.strip())
+                    if repaired:
+                        repair_notes.append(f"Auto-fixed C++ compiler error using {info}.")
+                subprocess.Popen(
+                    f'cmd.exe /k "g++ "{target_path}" -o "{exe_path}" && "{exe_path}""',
+                    cwd=work_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
             elif ext == ".js":
-                cmd = f'cmd.exe /k "node "{target_path}""'
-                subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                subprocess.Popen(
+                    f'cmd.exe /k "node "{target_path}""',
+                    cwd=work_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
             elif ext in (".bat", ".cmd"):
-                cmd = f'cmd.exe /k ""{target_path}""'
-                subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                subprocess.Popen(
+                    f'cmd.exe /k ""{target_path}""',
+                    cwd=work_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
             else:
                 os.startfile(target_path)
 
-            return f"Launched {file_label} ({target_path}) in a new Command Prompt window."
+            prefix = (" ".join(repair_notes) + " ") if repair_notes else ""
+            return f"{prefix}Launched {file_label} ({target_path}) in a new Command Prompt window."
         except Exception as e:
             return f"Failed to run {file_label}: {e}"
 

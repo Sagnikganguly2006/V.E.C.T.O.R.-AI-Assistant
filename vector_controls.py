@@ -1,12 +1,63 @@
 import os
-import platform
-import psutil
+import re
 import time
+import ctypes
+from ctypes import wintypes
+import psutil
 import pyautogui
 import pyperclip
 import subprocess
 import screen_brightness_control as sbc
 from AppOpener import open as open_app_native, close as close_app_native
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+# Win32 Constants for safe per-window management
+WM_CLOSE = 0x0010
+SW_MAXIMIZE = 3
+SW_SHOW = 5
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+GA_ROOTOWNER = 3
+GW_OWNER = 4
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+DWMWA_CLOAKED = 14
+MONITOR_DEFAULTTONEAREST = 2
+SWP_NOZORDER = 0x0004
+SWP_SHOWWINDOW = 0x0040
+VK_MENU = 0x12
+KEYEVENTF_KEYUP = 0x0002
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+try:
+    dwmapi = ctypes.windll.dwmapi
+except Exception:
+    dwmapi = None
+
 
 # ==========================================
 # 1. THE SYSTEM HANDS (PC Health & Safety)
@@ -69,8 +120,12 @@ class VectorHands:
             return f"Optimization encountered an issue: {e}"
 
     def hunt_and_terminate_process(self, process_name="mc-fw-host"):
-        """Hunts down and forcibly removes annoying background programs."""
-        clean_name = process_name.replace(".exe", "")
+        """Hunts down and forcibly removes annoying background programs (never V.E.C.T.O.R.)."""
+        clean_name = process_name.replace(".exe", "").strip()
+        protected_names = {"python", "pythonw", "cmd", "powershell", "pwsh", "windowsterminal", "conhost", "explorer"}
+        if clean_name.lower() in protected_names:
+            return f"Safety block: {clean_name} is a protected host/system process and cannot be terminated."
+
         if self.senses: 
             self.senses.speak(f"Hunting for background process: {clean_name}...")
         try:
@@ -106,13 +161,687 @@ class VectorHands:
         
 
 # ==========================================
-# 2. THE MOTOR SKILLS (Apps, Settings, Keyboard/Mouse)
+# 2. THE MOTOR SKILLS (Browsers, Apps, Windows, Settings, Input)
 # ==========================================
 class VectorControls:
     def __init__(self, senses_module):
         self.senses = senses_module
         pyautogui.FAILSAFE = True
         pyautogui.PAUSE = 0.05
+        self._last_window_list = []
+        self._last_disambiguated_list = []
+        self._protected_pids, self._protected_hwnds = self._get_self_identifiers()
+
+    # --- Universal Windows Browser Discovery & Launch ---
+    def _extract_exe_from_command(self, cmd_str):
+        """Extracts a valid .exe path from a Windows Registry shell command string."""
+        if not cmd_str:
+            return None
+        quoted = re.search(r'"([^"]+\.exe)"', cmd_str, re.IGNORECASE)
+        if quoted and os.path.isfile(quoted.group(1)):
+            return quoted.group(1)
+        unquoted = re.search(r'([^\s"]+\.exe)', cmd_str, re.IGNORECASE)
+        if unquoted and os.path.isfile(unquoted.group(1)):
+            return unquoted.group(1)
+        return None
+
+    def _discover_installed_browsers(self):
+        """Finds all browsers installed on this Windows PC via Registry and standard paths."""
+        browsers = {}
+
+        def register_browser(display_name, exe_path, extra_aliases=None):
+            if not exe_path or not os.path.isfile(exe_path):
+                return
+            norm_exe = os.path.normcase(os.path.abspath(exe_path))
+            exe_stem = os.path.splitext(os.path.basename(exe_path))[0].lower()
+            clean_disp = display_name.strip()
+            key = clean_disp.lower()
+
+            aliases = {key, exe_stem}
+            for token in re.split(r"[^a-z0-9]+", key):
+                if token and token not in {"microsoft", "mozilla", "google", "the", "browser", "stable", "edition"}:
+                    aliases.add(token)
+            if extra_aliases:
+                aliases.update(a.lower() for a in extra_aliases if a)
+
+            for existing in browsers.values():
+                if os.path.normcase(os.path.abspath(existing["exe"])) == norm_exe:
+                    existing["aliases"].update(aliases)
+                    return
+
+            browsers[key] = {
+                "name": clean_disp,
+                "exe": exe_path,
+                "aliases": aliases,
+            }
+
+        if winreg is not None:
+            reg_targets = [
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Clients\StartMenuInternet", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Clients\StartMenuInternet", winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Clients\StartMenuInternet", winreg.KEY_READ),
+            ]
+            for root, subkey, access in reg_targets:
+                try:
+                    with winreg.OpenKey(root, subkey, 0, access) as internet_key:
+                        count = winreg.QueryInfoKey(internet_key)[0]
+                        for i in range(count):
+                            browser_key_name = winreg.EnumKey(internet_key, i)
+                            try:
+                                with winreg.OpenKey(internet_key, browser_key_name, 0, access) as b_key:
+                                    try:
+                                        disp_name, _ = winreg.QueryValueEx(b_key, "")
+                                    except Exception:
+                                        disp_name = browser_key_name
+                                    with winreg.OpenKey(b_key, r"shell\open\command", 0, access) as cmd_key:
+                                        cmd_val, _ = winreg.QueryValueEx(cmd_key, "")
+                                        exe_path = self._extract_exe_from_command(cmd_val)
+                                        if exe_path:
+                                            register_browser(str(disp_name), exe_path, [browser_key_name])
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+
+            app_path_candidates = {
+                "Google Chrome": ("chrome.exe", ["chrome"]),
+                "Mozilla Firefox": ("firefox.exe", ["firefox"]),
+                "Microsoft Edge": ("msedge.exe", ["edge", "msedge"]),
+                "Brave": ("brave.exe", ["brave"]),
+                "Vivaldi": ("vivaldi.exe", ["vivaldi"]),
+                "Opera": ("opera.exe", ["opera"]),
+                "Arc": ("arc.exe", ["arc"]),
+                "LibreWolf": ("librewolf.exe", ["librewolf"]),
+                "Waterfox": ("waterfox.exe", ["waterfox"]),
+            }
+            for disp_name, (exe_name, aliases) in app_path_candidates.items():
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    try:
+                        path_key = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                        with winreg.OpenKey(root, path_key, 0, winreg.KEY_READ) as k:
+                            val, _ = winreg.QueryValueEx(k, "")
+                            exe_path = self._extract_exe_from_command(val) or (val if os.path.isfile(val) else None)
+                            if exe_path:
+                                register_browser(disp_name, exe_path, aliases)
+                    except Exception:
+                        continue
+
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LocalAppData", "")
+
+        known_paths = [
+            ("Google Chrome", os.path.join(pf, r"Google\Chrome\Application\chrome.exe"), ["chrome"]),
+            ("Google Chrome", os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"), ["chrome"]),
+            ("Google Chrome", os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"), ["chrome"]),
+            ("Mozilla Firefox", os.path.join(pf, r"Mozilla Firefox\firefox.exe"), ["firefox"]),
+            ("Mozilla Firefox", os.path.join(pf86, r"Mozilla Firefox\firefox.exe"), ["firefox"]),
+            ("Microsoft Edge", os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"), ["edge", "msedge"]),
+            ("Microsoft Edge", os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"), ["edge", "msedge"]),
+            ("Brave", os.path.join(pf, r"BraveSoftware\Brave-Browser\Application\brave.exe"), ["brave"]),
+            ("Brave", os.path.join(local_app, r"BraveSoftware\Brave-Browser\Application\brave.exe"), ["brave"]),
+            ("Vivaldi", os.path.join(local_app, r"Vivaldi\Application\vivaldi.exe"), ["vivaldi"]),
+            ("Vivaldi", os.path.join(pf, r"Vivaldi\Application\vivaldi.exe"), ["vivaldi"]),
+            ("Opera", os.path.join(local_app, r"Programs\Opera\opera.exe"), ["opera"]),
+            ("Opera GX", os.path.join(local_app, r"Programs\Opera GX\opera.exe"), ["opera gx", "operagx"]),
+            ("Tor Browser", os.path.join(os.path.expanduser("~"), r"Desktop\Tor Browser\Browser\firefox.exe"), ["tor"]),
+        ]
+        for disp_name, path, aliases in known_paths:
+            register_browser(disp_name, path, aliases)
+
+        return list(browsers.values())
+
+    def _get_default_browser(self, installed_browsers):
+        """Detects the user's Windows default HTTP browser."""
+        if not installed_browsers:
+            return None
+
+        if winreg is not None:
+            try:
+                key_path = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:
+                    prog_id, _ = winreg.QueryValueEx(k, "ProgId")
+                    prog_lower = str(prog_id).lower()
+                    prog_hints = [
+                        ("firefox", "firefox"),
+                        ("chrome", "chrome"),
+                        ("msedge", "edge"),
+                        ("brave", "brave"),
+                        ("vivaldi", "vivaldi"),
+                        ("opera", "opera"),
+                        ("librewolf", "librewolf"),
+                        ("waterfox", "waterfox"),
+                    ]
+                    for hint, alias in prog_hints:
+                        if hint in prog_lower:
+                            for b in installed_browsers:
+                                if alias in b["aliases"] or hint in b["name"].lower():
+                                    return b
+            except Exception:
+                pass
+
+        for preferred in ("firefox", "chrome", "brave", "vivaldi", "opera", "edge"):
+            for b in installed_browsers:
+                if preferred in b["aliases"]:
+                    return b
+        return installed_browsers[0]
+
+    def list_installed_browsers(self):
+        """Lists every web browser currently installed on this computer."""
+        installed = self._discover_installed_browsers()
+        if not installed:
+            return "No web browsers were detected on this computer."
+        default_b = self._get_default_browser(installed)
+        default_name = default_b["name"] if default_b else ""
+        items = [
+            f"{b['name']} (Default)" if b["name"] == default_name else b["name"]
+            for b in installed
+        ]
+        return f"Installed browsers on this PC: {', '.join(items)}."
+
+    def open_browser(self, browser_name="", url=""):
+        """Opens any browser installed on the PC (or the default browser if none is specified)."""
+        installed = self._discover_installed_browsers()
+        if not installed:
+            return "No web browsers were found installed on this computer."
+
+        clean_req = (browser_name or "").lower().replace("browser", "").replace("window", "").strip()
+        target_browser = None
+
+        if not clean_req or clean_req in {"default", "web", "internet", "any"}:
+            target_browser = self._get_default_browser(installed)
+        else:
+            for b in installed:
+                if clean_req in b["aliases"] or clean_req in b["name"].lower():
+                    target_browser = b
+                    break
+
+            if not target_browser:
+                available_names = ", ".join(b["name"] for b in installed)
+                return (
+                    f"'{browser_name.strip()}' is not installed on this computer. "
+                    f"Available browsers found: {available_names}."
+                )
+
+        exe_path = target_browser["exe"]
+        disp_name = target_browser["name"]
+        exe_lower = os.path.basename(exe_path).lower()
+
+        if self.senses:
+            self.senses.speak(f"Opening {disp_name} window...")
+
+        try:
+            args = [exe_path]
+            if "firefox" in exe_lower or "librewolf" in exe_lower or "waterfox" in exe_lower:
+                args.append("-new-window")
+            else:
+                args.append("--new-window")
+
+            if url and url.strip():
+                clean_url = url.strip()
+                if not clean_url.startswith(("http://", "https://")):
+                    clean_url = f"https://{clean_url}"
+                args.append(clean_url)
+
+            subprocess.Popen(args)
+            return f"Successfully opened {disp_name} browser window."
+        except Exception as e:
+            return f"Failed to launch {disp_name}: {e}"
+
+    # --- Self-Protected Full Window Controls (Maximize, Restore, Focus, Snap, Minimize, Close) ---
+    def _get_self_identifiers(self):
+        """Finds V.E.C.T.O.R.'s own PID, parent terminal PIDs, and console window handles."""
+        pids = {os.getpid()}
+        hwnds = set()
+
+        try:
+            console_hwnd = kernel32.GetConsoleWindow()
+            if console_hwnd:
+                hwnds.add(int(console_hwnd))
+                root_hwnd = user32.GetAncestor(wintypes.HWND(console_hwnd), GA_ROOTOWNER)
+                if root_hwnd:
+                    hwnds.add(int(root_hwnd))
+        except Exception:
+            pass
+
+        try:
+            proc = psutil.Process(os.getpid())
+            for parent in proc.parents():
+                pids.add(parent.pid)
+        except Exception:
+            pass
+
+        return pids, hwnds
+
+    def _is_window_cloaked(self, hwnd):
+        """Checks if a UWP/Windows frame is hidden in the background."""
+        if dwmapi is None:
+            return False
+        try:
+            cloaked = wintypes.DWORD(0)
+            res = dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(DWMWA_CLOAKED),
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            return res == 0 and cloaked.value != 0
+        except Exception:
+            return False
+
+    def _scan_windows(self):
+        """Returns (other_windows, self_window_dict_or_None)."""
+        self._protected_pids, self._protected_hwnds = self._get_self_identifiers()
+        ignored_titles = {
+            "program manager",
+            "windows input experience",
+            "microsoft text input application",
+        }
+        other_windows = []
+        self_windows = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_proc(hwnd, _lparam):
+            hwnd_int = int(hwnd)
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindow(hwnd, GW_OWNER) != 0:
+                return True
+
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if ex_style & WS_EX_TOOLWINDOW:
+                return True
+            if self._is_window_cloaked(hwnd):
+                return True
+
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if not title:
+                return True
+
+            title_lower = title.lower()
+            if title_lower in ignored_titles:
+                return True
+
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_int = int(pid.value)
+
+            try:
+                proc_name = psutil.Process(pid_int).name()
+            except Exception:
+                proc_name = "unknown.exe"
+
+            if user32.IsIconic(hwnd):
+                state = "Minimized"
+            elif user32.IsZoomed(hwnd):
+                state = "Maximized"
+            else:
+                state = "Normal"
+
+            entry = {
+                "hwnd": hwnd_int,
+                "pid": pid_int,
+                "title": title,
+                "process": proc_name,
+                "state": state,
+            }
+
+            is_self = (
+                hwnd_int in self._protected_hwnds
+                or pid_int in self._protected_pids
+                or "v.e.c.t.o.r" in title_lower
+                or "vector mainframe" in title_lower
+            )
+            if is_self:
+                self_windows.append(entry)
+            else:
+                other_windows.append(entry)
+            return True
+
+        user32.EnumWindows(enum_proc, 0)
+        for idx, win in enumerate(other_windows, start=1):
+            win["index"] = idx
+
+        # Prefer the window explicitly titled V.E.C.T.O.R. Mainframe if multiple console handles match
+        self_win = None
+        if self_windows:
+            self_win = next(
+                (w for w in self_windows if "v.e.c.t.o.r" in w["title"].lower() or "vector" in w["title"].lower()),
+                self_windows[0],
+            )
+            self._protected_hwnds.add(self_win["hwnd"])
+
+        return other_windows, self_win
+
+    def _enumerate_desktop_windows(self):
+        """Lists all visible user windows while excluding V.E.C.T.O.R.'s own window."""
+        other_windows, _ = self._scan_windows()
+        return other_windows
+
+    def _is_valid_target_hwnd(self, hwnd, allow_self=False):
+        hwnd_int = int(hwnd)
+        if not allow_self and hwnd_int in self._protected_hwnds:
+            return False
+        return bool(user32.IsWindow(wintypes.HWND(hwnd_int)))
+
+    def _bring_to_foreground(self, hwnd):
+        """Brings a window cleanly to the front on Windows."""
+        h = wintypes.HWND(int(hwnd))
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, SW_RESTORE)
+        else:
+            user32.ShowWindow(h, SW_SHOW)
+
+        user32.keybd_event(VK_MENU, 0, 0, 0)
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        user32.SetForegroundWindow(h)
+        user32.BringWindowToTop(h)
+
+    def _post_close_window(self, hwnd, allow_self=False):
+        # Never allow closing V.E.C.T.O.R.'s own window via close_window
+        if not self._is_valid_target_hwnd(hwnd, allow_self=False):
+            return False
+        return bool(user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
+
+    def _post_minimize_window(self, hwnd, allow_self=False):
+        if not self._is_valid_target_hwnd(hwnd, allow_self=allow_self):
+            return False
+        user32.ShowWindow(wintypes.HWND(hwnd), SW_MINIMIZE)
+        return True
+
+    def _post_maximize_window(self, hwnd, allow_self=False):
+        if not self._is_valid_target_hwnd(hwnd, allow_self=allow_self):
+            return False
+        h = wintypes.HWND(int(hwnd))
+        if user32.IsIconic(h):
+            user32.ShowWindow(h, SW_RESTORE)
+        user32.ShowWindow(h, SW_MAXIMIZE)
+        self._bring_to_foreground(hwnd)
+        return True
+
+    def _post_restore_window(self, hwnd, allow_self=False):
+        if not self._is_valid_target_hwnd(hwnd, allow_self=allow_self):
+            return False
+        h = wintypes.HWND(int(hwnd))
+        user32.ShowWindow(h, SW_RESTORE)
+        self._bring_to_foreground(hwnd)
+        return True
+
+    def _post_focus_window(self, hwnd, allow_self=False):
+        if not self._is_valid_target_hwnd(hwnd, allow_self=allow_self):
+            return False
+        self._bring_to_foreground(hwnd)
+        return True
+
+    def _post_snap_window(self, hwnd, position, allow_self=False):
+        """Snaps or centers a window inside the monitor's usable work area."""
+        if not self._is_valid_target_hwnd(hwnd, allow_self=allow_self):
+            return False
+        h = wintypes.HWND(int(hwnd))
+        user32.ShowWindow(h, SW_RESTORE)
+
+        monitor = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+            return False
+
+        work_left = mi.rcWork.left
+        work_top = mi.rcWork.top
+        work_w = mi.rcWork.right - mi.rcWork.left
+        work_h = mi.rcWork.bottom - mi.rcWork.top
+
+        pos = position.lower().strip()
+        if pos in {"left", "snap_left"}:
+            x, y, w, height = work_left, work_top, work_w // 2, work_h
+        elif pos in {"right", "snap_right"}:
+            x, y, w, height = work_left + (work_w // 2), work_top, work_w - (work_w // 2), work_h
+        elif pos in {"top", "snap_top"}:
+            x, y, w, height = work_left, work_top, work_w, work_h // 2
+        elif pos in {"bottom", "snap_bottom"}:
+            x, y, w, height = work_left, work_top + (work_h // 2), work_w, work_h - (work_h // 2)
+        else:  # center
+            w = int(work_w * 0.75)
+            height = int(work_h * 0.80)
+            x = work_left + (work_w - w) // 2
+            y = work_top + (work_h - height) // 2
+
+        user32.SetWindowPos(h, 0, int(x), int(y), int(w), int(height), SWP_NOZORDER | SWP_SHOWWINDOW)
+        self._bring_to_foreground(hwnd)
+        return True
+
+    def list_open_windows(self):
+        """Returns a numbered list of all open desktop windows and their states."""
+        windows, self_win = self._scan_windows()
+        self._last_window_list = windows
+        self._last_disambiguated_list = []
+
+        self_note = (
+            f"V.E.C.T.O.R. host window: {self_win['title']} [{self_win['state']}] (can be focused/centered/maximized/snapped, never closed)."
+            if self_win
+            else "V.E.C.T.O.R. host window is protected."
+        )
+
+        if not windows:
+            return f"No other open windows were found on the desktop. {self_note}"
+
+        lines = [f"{w['index']}. {w['title']} [{w['process']} - {w['state']}]" for w in windows]
+        return "Open windows:\n" + "\n".join(lines) + f"\n({self_note})"
+
+    def _is_self_target_query(self, query_lower, live_windows):
+        """Detects when the Boss explicitly wants to focus/center/maximize V.E.C.T.O.R.'s own window."""
+        self_phrases = (
+            "vector", "v.e.c.t.o.r", "mainframe", "your window", "yourself",
+            "self", "own window", "running on", "this window", "current window",
+        )
+        if any(phrase in query_lower for phrase in self_phrases):
+            return True
+
+        # If Boss says "terminal" or "console" and no separate terminal window is open, target V.E.C.T.O.R.'s terminal
+        if any(word in query_lower for word in ("terminal", "console")):
+            has_other_terminal = any(
+                any(t in w["title"].lower() or t in w["process"].lower() for t in ("terminal", "cmd", "powershell", "pwsh", "console"))
+                for w in live_windows
+            )
+            if not has_other_terminal:
+                return True
+
+        return False
+
+    def _select_target_windows(self, target, all_flag, action_verb):
+        """Resolves target windows for any window action; allows layout actions on self, blocks close on self."""
+        live_windows, self_win = self._scan_windows()
+        query = (target or "").strip()
+        query_lower = query.lower()
+
+        # 0. Explicit request targeting V.E.C.T.O.R.'s own window
+        if query and not all_flag and self._is_self_target_query(query_lower, live_windows):
+            if action_verb == "close":
+                return [], [], (
+                    "Safety block: V.E.C.T.O.R.'s own window cannot be closed. "
+                    "Say 'shut down vector' if you want to exit."
+                )
+            if self_win:
+                return [self_win], [], None
+            return [], [], "Could not locate V.E.C.T.O.R.'s host window handle."
+
+        # 1. Act on ALL other open windows on the desktop (always sparing V.E.C.T.O.R.)
+        if (all_flag and not query) or query_lower in {
+            "all", "all windows", "everything", "other windows",
+            "all other windows", "every window", "windows"
+        }:
+            self._last_disambiguated_list = []
+            if not live_windows:
+                return [], [], f"No other open windows to {action_verb}. V.E.C.T.O.R.'s own window remains active."
+            return live_windows, [], None
+
+        if not query:
+            return [], [], self.list_open_windows()
+
+        # 2. Check if Boss specified one or more numbers (e.g., "2", "2, 3, 4", "window 2")
+        raw_nums = [int(n) for n in re.findall(r"\b(\d+)\b", query_lower)]
+        ordinal_map = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+        if not raw_nums:
+            for word, idx in ordinal_map.items():
+                if re.search(rf"\b{word}\b", query_lower):
+                    raw_nums.append(idx)
+
+        stripped_non_num = re.sub(
+            r"\b(\d+|first|second|third|fourth|fifth|window|windows|number|no|and|the|"
+            r"close|minimize|maximize|unmaximize|restore|focus|switch|to|snap|left|right|top|bottom|center)\b",
+            "",
+            query_lower,
+        ).strip(" ,.-")
+
+        if raw_nums and not stripped_non_num:
+            if self._last_disambiguated_list:
+                ref_list = [
+                    w for w in self._last_disambiguated_list
+                    if user32.IsWindow(wintypes.HWND(w["hwnd"]))
+                ]
+            elif self._last_window_list:
+                ref_list = [
+                    w for w in self._last_window_list
+                    if user32.IsWindow(wintypes.HWND(w["hwnd"]))
+                ]
+            else:
+                ref_list = live_windows
+
+            selected = []
+            missing = []
+            for num in dict.fromkeys(raw_nums):
+                match_win = next((w for w in ref_list if w["index"] == num), None)
+                if match_win:
+                    selected.append(match_win)
+                else:
+                    missing.append(str(num))
+
+            self._last_disambiguated_list = []
+            if not selected:
+                return [], [], f"Window number(s) {', '.join(missing)} not found. {self.list_open_windows()}"
+            return selected, [], None
+
+        # 3. Match by window title or process name
+        wants_all_matching = all_flag or bool(re.search(r"\b(both|all|every)\b", query_lower))
+        clean_query = re.sub(
+            r"\b(both|all|every|windows|window|browser|app|the)\b", "", query_lower
+        ).replace(".exe", "").strip(" ,.-")
+
+        matches = [
+            w for w in live_windows
+            if clean_query and (
+                clean_query in w["title"].lower()
+                or clean_query in w["process"].lower().replace(".exe", "")
+            )
+        ]
+
+        if not matches:
+            return [], [], f"No open window matched '{query}'."
+
+        if len(matches) == 1 or wants_all_matching:
+            self._last_disambiguated_list = []
+            return matches, [], None
+
+        # 4. Multiple matching windows exist -> ask Boss which number to pick
+        disambig = []
+        for idx, win in enumerate(matches, start=1):
+            entry = dict(win)
+            entry["index"] = idx
+            disambig.append(entry)
+        self._last_disambiguated_list = disambig
+
+        options = "\n".join([f"{w['index']}. {w['title']} [{w['process']} - {w['state']}]" for w in disambig])
+        return [], disambig, (
+            f"Multiple matching windows are open:\n{options}\n"
+            f"Ask the Boss which number to {action_verb}, or say 'both' / 'all' to {action_verb} all of them."
+        )
+
+    def manage_window(self, action, target="", apply_to_all=False):
+        """Performs maximize, restore, focus, snap, center, minimize, or close on desktop windows."""
+        act = (action or "").lower().strip().replace(" ", "_")
+
+        if act == "minimize":
+            return self.minimize_window(target=target, minimize_all=apply_to_all)
+        if act == "close":
+            return self.close_window(target=target, close_all=apply_to_all)
+
+        action_map = {
+            "maximize": ("maximize", "Maximized", self._post_maximize_window),
+            "restore": ("restore", "Restored", self._post_restore_window),
+            "unmaximize": ("unmaximize", "Unmaximized", self._post_restore_window),
+            "focus": ("focus", "Focused", self._post_focus_window),
+            "switch": ("switch to", "Switched to", self._post_focus_window),
+            "bring_to_front": ("bring to front", "Brought to front", self._post_focus_window),
+            "show": ("show", "Shown", self._post_focus_window),
+            "snap_left": ("snap left", "Snapped left", lambda h, allow_self=False: self._post_snap_window(h, "left", allow_self)),
+            "left": ("snap left", "Snapped left", lambda h, allow_self=False: self._post_snap_window(h, "left", allow_self)),
+            "snap_right": ("snap right", "Snapped right", lambda h, allow_self=False: self._post_snap_window(h, "right", allow_self)),
+            "right": ("snap right", "Snapped right", lambda h, allow_self=False: self._post_snap_window(h, "right", allow_self)),
+            "snap_top": ("snap top", "Snapped top", lambda h, allow_self=False: self._post_snap_window(h, "top", allow_self)),
+            "top": ("snap top", "Snapped top", lambda h, allow_self=False: self._post_snap_window(h, "top", allow_self)),
+            "snap_bottom": ("snap bottom", "Snapped bottom", lambda h, allow_self=False: self._post_snap_window(h, "bottom", allow_self)),
+            "bottom": ("snap bottom", "Snapped bottom", lambda h, allow_self=False: self._post_snap_window(h, "bottom", allow_self)),
+            "center": ("center", "Centered", lambda h, allow_self=False: self._post_snap_window(h, "center", allow_self)),
+        }
+
+        if act not in action_map:
+            return (
+                f"Unknown window action '{action}'. Supported actions: "
+                "maximize, restore, unmaximize, focus, snap_left, snap_right, snap_top, snap_bottom, center, minimize, close."
+            )
+
+        verb, past_label, handler = action_map[act]
+        selected, _, prompt_msg = self._select_target_windows(target, apply_to_all, verb)
+        if prompt_msg:
+            return prompt_msg
+
+        affected = []
+        for win in selected:
+            is_self_win = int(win["hwnd"]) in self._protected_hwnds
+            if handler(win["hwnd"], allow_self=is_self_win):
+                affected.append(win["title"])
+
+        if self.senses:
+            self.senses.speak(f"{past_label} {len(affected)} window(s).")
+        return f"{past_label} {len(affected)} window(s): {', '.join(affected)}."
+
+    def minimize_window(self, target="", minimize_all=False):
+        """Safely minimizes specific or all desktop windows (sparing V.E.C.T.O.R. unless explicitly targeted)."""
+        selected, _, prompt_msg = self._select_target_windows(target, minimize_all, "minimize")
+        if prompt_msg:
+            return prompt_msg
+
+        minimized_titles = []
+        for win in selected:
+            is_self_win = int(win["hwnd"]) in self._protected_hwnds
+            if self._post_minimize_window(win["hwnd"], allow_self=is_self_win):
+                minimized_titles.append(win["title"])
+
+        if self.senses:
+            self.senses.speak(f"Minimized {len(minimized_titles)} window(s).")
+        return f"Successfully minimized {len(minimized_titles)} window(s): {', '.join(minimized_titles)}."
+
+    def close_window(self, target="", close_all=False):
+        """Safely closes all windows, multiple numbered windows, or matching app windows (never V.E.C.T.O.R.)."""
+        selected, _, prompt_msg = self._select_target_windows(target, close_all, "close")
+        if prompt_msg:
+            return prompt_msg
+
+        closed_titles = []
+        for win in selected:
+            if self._post_close_window(win["hwnd"], allow_self=False):
+                closed_titles.append(win["title"])
+
+        self._last_window_list = []
+        if self.senses:
+            self.senses.speak(f"Closed {len(closed_titles)} window(s) while keeping my own terminal safe.")
+        return f"Successfully closed {len(closed_titles)} window(s) (V.E.C.T.O.R. spared): {', '.join(closed_titles)}."
 
     # --- Direct Windows Settings Navigation ---
     def open_windows_setting(self, setting_name):
@@ -202,10 +931,20 @@ class VectorControls:
 
     # --- App Controls ---
     def launch_app(self, app_name):
-        clean_name = app_name.lower().replace("browser", "").strip()
-        if "setting" in clean_name:
-            return self.open_windows_setting(clean_name)
-        if self.senses: self.senses.speak(f"Initializing launch sequence for {clean_name}...")
+        raw_lower = app_name.lower().strip()
+        if "setting" in raw_lower:
+            return self.open_windows_setting(raw_lower)
+
+        browser_keywords = {
+            "browser", "chrome", "firefox", "edge", "msedge",
+            "brave", "vivaldi", "opera", "arc", "librewolf", "waterfox", "tor"
+        }
+        if any(bk in raw_lower for bk in browser_keywords):
+            return self.open_browser(browser_name=app_name)
+
+        clean_name = raw_lower.replace("window", "").strip()
+        if self.senses:
+            self.senses.speak(f"Initializing launch sequence for {clean_name}...")
         try:
             open_app_native(clean_name, match_closest=True, output=False)
             return f"Successfully opened {clean_name}."
@@ -217,8 +956,24 @@ class VectorControls:
                 return f"I was unable to locate {app_name}."
 
     def close_app(self, app_name):
+        """Safely closes windows/apps without ever killing V.E.C.T.O.R.'s own host terminal."""
         clean_name = app_name.lower().replace("browser", "").strip()
-        if self.senses: self.senses.speak(f"Closing {clean_name}...")
+
+        protected_host_terms = {
+            "window", "windows", "all", "everything", "vector",
+            "python", "cmd", "command prompt", "terminal", "powershell", "conhost", "explorer"
+        }
+        if any(term in clean_name for term in protected_host_terms):
+            if clean_name in {"window", "windows", "all", "all windows", "everything"}:
+                return self.close_window(close_all=True)
+            return self.close_window(target=clean_name)
+
+        window_result = self.close_window(target=clean_name)
+        if not window_result.startswith("No open window matched"):
+            return window_result
+
+        if self.senses:
+            self.senses.speak(f"Closing {clean_name}...")
         try:
             close_app_native(clean_name, match_closest=True, output=False)
             return f"Successfully closed {clean_name}."
