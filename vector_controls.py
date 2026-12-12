@@ -161,7 +161,7 @@ class VectorHands:
         
 
 # ==========================================
-# 2. THE MOTOR SKILLS (Browsers, Apps, Windows, Settings, Input)
+# 2. THE MOTOR SKILLS (Browsers, Apps, Windows, Settings, UI Automation)
 # ==========================================
 class VectorControls:
     def __init__(self, senses_module):
@@ -171,6 +171,250 @@ class VectorControls:
         self._last_window_list = []
         self._last_disambiguated_list = []
         self._protected_pids, self._protected_hwnds = self._get_self_identifiers()
+
+    # --- Direct OS-Level System Settings (Power Mode, Wi-Fi, Bluetooth, Theme, etc.) ---
+    def _run_ps(self, script):
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode, (res.stdout or "").strip(), (res.stderr or "").strip()
+
+    def set_power_mode(self, mode):
+        """Sets Windows 11 Power Mode directly via Windows Power Overlay GUIDs (no UI clicking needed)."""
+        query = (mode or "").lower().strip()
+        overlay_map = {
+            "efficiency": ("961cc777-2547-4f9d-8174-7d86181b8a7a", "Best power efficiency"),
+            "power saver": ("961cc777-2547-4f9d-8174-7d86181b8a7a", "Best power efficiency"),
+            "battery": ("961cc777-2547-4f9d-8174-7d86181b8a7a", "Best power efficiency"),
+            "low": ("961cc777-2547-4f9d-8174-7d86181b8a7a", "Best power efficiency"),
+            "balanced": ("00000000-0000-0000-0000-000000000000", "Balanced"),
+            "normal": ("00000000-0000-0000-0000-000000000000", "Balanced"),
+            "default": ("00000000-0000-0000-0000-000000000000", "Balanced"),
+            "performance": ("ded574b5-45a0-4f42-8737-46345c09c238", "Best performance"),
+            "high": ("ded574b5-45a0-4f42-8737-46345c09c238", "Best performance"),
+            "max": ("ded574b5-45a0-4f42-8737-46345c09c238", "Best performance"),
+        }
+
+        chosen = None
+        for key, pair in overlay_map.items():
+            if key in query:
+                chosen = pair
+                break
+
+        if not chosen:
+            return f"Unknown power mode '{mode}'. Use 'Best power efficiency', 'Balanced', or 'Best performance'."
+
+        guid, label = chosen
+        if self.senses:
+            self.senses.speak(f"Setting Windows power mode to {label}...")
+
+        # 1. Apply via powercfg /setacvalueindex + /setdcvalueindex or /setactive overlay
+        code, out, err = self._run_ps(
+            f"powercfg /setactive {guid} 2>$null; "
+            f"if ($LASTEXITCODE -ne 0) {{ "
+            f"  $code = 'using System; using System.Runtime.InteropServices; "
+            f"  public class Pwr {{ [DllImport(\"powrprof.dll\")] public static extern uint PowerSetActiveOverlayScheme(ref Guid OverlaySchemeGuid); }}'; "
+            f"  Add-Type -TypeDefinition $code; "
+            f"  $g = [Guid]'{guid}'; "
+            f"  $r = [Pwr]::PowerSetActiveOverlayScheme([ref]$g); "
+            f"  Write-Output \"API:$r\" "
+            f"}} else {{ Write-Output 'OK' }}"
+        )
+
+        # 2. If Settings > Power & battery is open on screen, refresh/select the dropdown via UI Automation too
+        self.click_ui_element(
+            element_name="Power mode",
+            select_option=label,
+            window_title="Settings",
+            silent_if_missing=True,
+        )
+
+        if "OK" in out or "API:0" in out:
+            return f"Successfully set Windows Power mode to '{label}'."
+        return f"Applied '{label}' power mode ({out or err})."
+
+    def set_system_setting(self, setting, value):
+        """Directly changes Windows system settings (power_mode, wifi, bluetooth, dark_mode, night_light, battery_saver)."""
+        s = (setting or "").lower().strip().replace(" ", "_")
+        v = (value or "").lower().strip()
+
+        if "power" in s or "performance" in s or "efficiency" in s:
+            return self.set_power_mode(v or s)
+
+        if "wifi" in s or "wi-fi" in s:
+            enable = v in {"on", "enable", "enabled", "true", "1", "connect"}
+            action_word = "enable" if enable else "disable"
+            code, out, err = self._run_ps(
+                f"Get-NetAdapter | Where-Object {{ $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\\.11' -or $_.Name -match 'Wi-Fi' }} | "
+                f"ForEach-Object {{ {action_word.capitalize()}-NetAdapter -Name $_.Name -Confirm:$false }}; Write-Output 'DONE'"
+            )
+            if "DONE" in out and code == 0:
+                return f"Wi-Fi has been turned {'ON' if enable else 'OFF'}."
+            # Fallback to UI Automation on Quick Settings / Settings
+            self.open_windows_setting("wifi")
+            time.sleep(1.2)
+            return self.click_ui_element("Wi-Fi", window_title="Settings")
+
+        if "bluetooth" in s:
+            enable = v in {"on", "enable", "enabled", "true", "1"}
+            ps = (
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+                "Function Await($WinRtTask, $ResultType) { $asTask = $asTaskGeneric.MakeGenericMethod($ResultType); $netTask = $asTask.Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }; "
+                "[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null; "
+                "$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]); "
+                "$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' }; "
+                f"if ($bt) {{ Await ($bt.SetStateAsync([Windows.Devices.Radios.RadioState]::{'On' if enable else 'Off'})) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null; Write-Output 'BT_OK' }}"
+            )
+            _, out, _ = self._run_ps(ps)
+            if "BT_OK" in out:
+                return f"Bluetooth turned {'ON' if enable else 'OFF'}."
+            self.open_windows_setting("bluetooth")
+            time.sleep(1.2)
+            return self.click_ui_element("Bluetooth", window_title="Settings")
+
+        if "dark" in s or "theme" in s or "light" in s:
+            dark = ("dark" in v) or (s == "dark_mode" and v in {"on", "true", "1", "enable"})
+            val_num = 0 if dark else 1
+            self._run_ps(
+                f"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name 'AppsUseLightTheme' -Value {val_num}; "
+                f"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' -Name 'SystemUsesLightTheme' -Value {val_num}"
+            )
+            return f"Switched Windows theme to {'Dark' if dark else 'Light'} mode."
+
+        if "battery_saver" in s or "energy_saver" in s:
+            enable = v in {"on", "enable", "enabled", "true", "1"}
+            pct = 100 if enable else 20
+            self._run_ps(f"powercfg /setdcvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD {pct}; powercfg /setactive SCHEME_CURRENT")
+            return f"Battery/Energy Saver threshold set to {pct}% ({'ON' if enable else 'OFF'})."
+
+        if "night_light" in s:
+            self.open_windows_setting("display")
+            time.sleep(1.2)
+            return self.click_ui_element("Night light", window_title="Settings")
+
+        return f"Unsupported direct system setting '{setting}'."
+
+    # --- Windows UI Automation (Click Any Button, Dropdown, or Toggle by Exact Text) ---
+    def click_ui_element(self, element_name, select_option="", window_title="", silent_if_missing=False):
+        """Finds and clicks any Windows UI control (button, dropdown, toggle, tab) by its exact visible label."""
+        target_label = (element_name or "").strip()
+        if not target_label:
+            return "No UI element label provided."
+
+        if not silent_if_missing and self.senses:
+            self.senses.speak(f"Locating '{target_label}' control...")
+
+        safe_label = target_label.replace("'", "''")
+        safe_opt = (select_option or "").strip().replace("'", "''")
+        safe_win = (window_title or "").strip().replace("'", "''")
+
+        ps_script = f"""
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        Add-Type -AssemblyName System.Windows.Forms
+
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        if ('{safe_win}' -ne '') {{
+            $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($w in $wins) {{
+                if ($w.Current.Name -like '*{safe_win}*') {{
+                    $root = $w
+                    break
+                }}
+            }}
+        }}
+
+        $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        $target = $null
+        foreach ($el in $all) {{
+            $n = $el.Current.Name
+            if ($n -and ($n -eq '{safe_label}' -or $n -like '*{safe_label}*')) {{
+                $ct = $el.Current.ControlType.ProgrammaticName
+                if ($ct -in @('ControlType.ComboBox','ControlType.Button','ControlType.CheckBox','ControlType.RadioButton','ControlType.MenuItem','ControlType.ListItem','ControlType.TabItem','ControlType.Hyperlink')) {{
+                    $target = $el
+                    break
+                }}
+                if (-not $target) {{ $target = $el }}
+            }}
+        }}
+
+        if (-not $target) {{
+            Write-Output 'NOT_FOUND'
+            exit 0
+        }}
+
+        try {{ $target.SetFocus() }} catch {{}}
+        Start-Sleep -Milliseconds 120
+
+        $acted = $false
+        $expPat = $null
+        if ($target.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expPat)) {{
+            $expPat.Expand()
+            $acted = $true
+        }}
+        if (-not $acted) {{
+            $invPat = $null
+            if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {{
+                $invPat.Invoke()
+                $acted = $true
+            }}
+        }}
+        if (-not $acted) {{
+            $togPat = $null
+            if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$togPat)) {{
+                $togPat.Toggle()
+                $acted = $true
+            }}
+        }}
+        if (-not $acted) {{
+            $rect = $target.Current.BoundingRectangle
+            if ($rect.Width -gt 0 -and $rect.Height -gt 0) {{
+                $cx = [int]($rect.Left + $rect.Width / 2)
+                $cy = [int]($rect.Top + $rect.Height / 2)
+                [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point($cx, $cy)
+                $acted = $true
+            }}
+        }}
+
+        if ('{safe_opt}' -ne '') {{
+            Start-Sleep -Milliseconds 350
+            $popupRoot = [System.Windows.Automation.AutomationElement]::RootElement
+            $items = $popupRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($it in $items) {{
+                $in = $it.Current.Name
+                if ($in -and ($in -eq '{safe_opt}' -or $in -like '*{safe_opt}*')) {{
+                    $selPat = $null
+                    if ($it.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {{
+                        $selPat.Select()
+                        Write-Output "SELECTED:$in"
+                        exit 0
+                    }}
+                    $inv2 = $null
+                    if ($it.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv2)) {{
+                        $inv2.Invoke()
+                        Write-Output "SELECTED:$in"
+                        exit 0
+                    }}
+                }}
+            }}
+        }}
+
+        Write-Output ("CLICKED:" + $target.Current.Name)
+        """
+
+        _, out, err = self._run_ps(ps_script)
+        if "SELECTED:" in out:
+            picked = out.split("SELECTED:", 1)[1].strip()
+            return f"Clicked '{target_label}' and selected '{picked}'."
+        if "CLICKED:" in out:
+            clicked_name = out.split("CLICKED:", 1)[1].strip()
+            return f"Successfully activated UI control '{clicked_name}'."
+        if silent_if_missing:
+            return ""
+        return f"Could not find UI control '{target_label}' on screen ({err or 'not visible'})."
 
     # --- Universal Windows Browser Discovery & Launch ---
     def _extract_exe_from_command(self, cmd_str):
@@ -508,7 +752,6 @@ class VectorControls:
         for idx, win in enumerate(other_windows, start=1):
             win["index"] = idx
 
-        # Prefer the window explicitly titled V.E.C.T.O.R. Mainframe if multiple console handles match
         self_win = None
         if self_windows:
             self_win = next(
@@ -544,7 +787,6 @@ class VectorControls:
         user32.BringWindowToTop(h)
 
     def _post_close_window(self, hwnd, allow_self=False):
-        # Never allow closing V.E.C.T.O.R.'s own window via close_window
         if not self._is_valid_target_hwnd(hwnd, allow_self=False):
             return False
         return bool(user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
@@ -643,7 +885,6 @@ class VectorControls:
         if any(phrase in query_lower for phrase in self_phrases):
             return True
 
-        # If Boss says "terminal" or "console" and no separate terminal window is open, target V.E.C.T.O.R.'s terminal
         if any(word in query_lower for word in ("terminal", "console")):
             has_other_terminal = any(
                 any(t in w["title"].lower() or t in w["process"].lower() for t in ("terminal", "cmd", "powershell", "pwsh", "console"))
@@ -660,7 +901,6 @@ class VectorControls:
         query = (target or "").strip()
         query_lower = query.lower()
 
-        # 0. Explicit request targeting V.E.C.T.O.R.'s own window
         if query and not all_flag and self._is_self_target_query(query_lower, live_windows):
             if action_verb == "close":
                 return [], [], (
@@ -671,7 +911,6 @@ class VectorControls:
                 return [self_win], [], None
             return [], [], "Could not locate V.E.C.T.O.R.'s host window handle."
 
-        # 1. Act on ALL other open windows on the desktop (always sparing V.E.C.T.O.R.)
         if (all_flag and not query) or query_lower in {
             "all", "all windows", "everything", "other windows",
             "all other windows", "every window", "windows"
@@ -684,7 +923,6 @@ class VectorControls:
         if not query:
             return [], [], self.list_open_windows()
 
-        # 2. Check if Boss specified one or more numbers (e.g., "2", "2, 3, 4", "window 2")
         raw_nums = [int(n) for n in re.findall(r"\b(\d+)\b", query_lower)]
         ordinal_map = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
         if not raw_nums:
@@ -727,7 +965,6 @@ class VectorControls:
                 return [], [], f"Window number(s) {', '.join(missing)} not found. {self.list_open_windows()}"
             return selected, [], None
 
-        # 3. Match by window title or process name
         wants_all_matching = all_flag or bool(re.search(r"\b(both|all|every)\b", query_lower))
         clean_query = re.sub(
             r"\b(both|all|every|windows|window|browser|app|the)\b", "", query_lower
@@ -748,7 +985,6 @@ class VectorControls:
             self._last_disambiguated_list = []
             return matches, [], None
 
-        # 4. Multiple matching windows exist -> ask Boss which number to pick
         disambig = []
         for idx, win in enumerate(matches, start=1):
             entry = dict(win)

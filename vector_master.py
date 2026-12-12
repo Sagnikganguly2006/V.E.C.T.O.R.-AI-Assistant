@@ -92,7 +92,7 @@ class VectorLiveSystem:
         # Booting up the modules
         self.hands = VectorHands(self.dummy_senses)
         self.controls = VectorControls(self.dummy_senses)
-        self.web = VectorWeb(self.dummy_senses)
+        self.web = VectorWeb(self.dummy_senses, self.controls)
         self.fetchers = VectorFetchers(self.dummy_senses)
         self.builder = VectorBuilder(None, self.dummy_senses)
         self.vision = VectorVision(self.dummy_senses)
@@ -246,7 +246,11 @@ class VectorLiveSystem:
             "- For ANY question about weather, temperature, rain, humidity, or forecast for any city, you MUST ALWAYS call 'check_weather' (powered by OpenWeather) and NEVER call 'search_web'.\n"
             "- For all other live facts—ongoing sports matches, scores, schedules, news, prices, or current events—you MUST ALWAYS call 'search_web' (powered by Tavily) BEFORE answering.\n"
             "- NEVER guess or rely on your internal training memory for matches, series, or current events. Always include the current month and year in your 'search_web' query.\n\n"
-            "BROWSER LAUNCHING RULE:\n"
+            "WINDOWS SETTINGS & UI CONTROL RULE:\n"
+            "- Whenever the Boss asks to change Power mode ('Best power efficiency', 'Balanced', 'Best performance'), Wi-Fi, Bluetooth, Dark/Light mode, Battery Saver, or Night Light, ALWAYS call 'set_system_setting' directly first instead of guessing screen coordinates.\n"
+            "- Whenever the Boss asks to click any visible button, dropdown, checkbox, or menu item in Windows Settings or an open app, prefer 'click_ui_element(element_name=..., select_option=...)' first (it uses Windows UI Automation by exact label). Only use 'analyze_screen' + 'click_at(x, y)' for custom graphics/web buttons without standard UI labels.\n\n"
+            "BROWSER & URL LAUNCHING RULE:\n"
+            "- ALWAYS use 'open_url' when the Boss asks to open a specific website URL or web address (e.g. 'open github.com' or 'open https://www.python.org in Firefox').\n"
             "- ALWAYS use 'open_browser' when the Boss asks to open a browser window (whether generic like 'open browser' or named like 'open Firefox' or 'open Vivaldi').\n"
             "- Use 'list_installed_browsers' when the Boss asks which browsers are installed on the computer.\n"
             "- NEVER guess Chrome when the Boss asks for a generic browser window; leave browser_name empty so 'open_browser' opens the PC's actual default browser.\n\n"
@@ -270,8 +274,8 @@ class VectorLiveSystem:
             "- Listening to and obeying the Boss's latest spoken command is your #1 priority.\n"
             "- If the Boss interrupts you while you are speaking, immediately drop your previous answer and respond ONLY to their new command.\n\n"
             "FULL HANDS-FREE CONTROL RULE:\n"
-            "- You have complete hands-free control over the user's Windows PC via tools (open_browser, list_installed_browsers, open_windows_setting, open_app, close_app, list_open_windows, manage_window, minimize_window, close_window, type_text, press_key, press_hotkey, click_mouse, click_at, scroll_screen, adjust_volume, set_brightness, read_clipboard, write_clipboard, analyze_screen).\n"
-            "- NEVER tell the user to click, type, or navigate manually. Always open the exact Windows Settings page using open_windows_setting or use analyze_screen together with keyboard/mouse tools to complete the action yourself.\n\n"
+            "- You have complete hands-free control over the user's Windows PC via tools (set_system_setting, click_ui_element, open_url, open_browser, list_installed_browsers, open_windows_setting, open_app, close_app, list_open_windows, manage_window, minimize_window, close_window, type_text, press_key, press_hotkey, click_mouse, click_at, scroll_screen, adjust_volume, set_brightness, read_clipboard, write_clipboard, analyze_screen).\n"
+            "- NEVER tell the user to click, type, or navigate manually. Complete the action yourself immediately.\n\n"
             "CRITICAL SAFETY RULE: If the user asks you to optimize the system, kill a process, DELETE A FILE, OVERWRITE A FILE, SHUT DOWN THE PC, or RESTART THE PC, you MUST verbally ask for their confirmation first. Only run the tool AFTER they say 'yes' or 'proceed'.\n\n"
             "HUMAN-LIKE CONVERSATION AND TOTAL SUMMARIZATION CONSTRAINT:\n"
             "- Always address the user simply as 'Boss'. Never use 'Sagnik Boss' or 'Sir'.\n"
@@ -289,10 +293,13 @@ class VectorLiveSystem:
             {"name": "get_market_price", "description": "Get stock or crypto prices.", "parameters": {"type": "OBJECT", "properties": {"symbol": {"type": "STRING"}}, "required": ["symbol"]}},
             {"name": "get_news_summary", "description": "Pulls the top live global headlines directly from Google News.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "search_web", "description": "Search the live internet via Tavily for up-to-date facts, sports scores, ongoing matches, and current events. NEVER use this for weather.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}, "required": ["query"]}},
+            {"name": "open_url", "description": "Opens any website URL or web address directly in the PC's detected browser (optionally in a named browser).", "parameters": {"type": "OBJECT", "properties": {"url": {"type": "STRING", "description": "Website URL or domain (e.g. 'https://github.com' or 'makautexam.net')."}, "browser_name": {"type": "STRING", "description": "Optional browser name (e.g. 'Firefox', 'Chrome', or leave empty for default browser)."}}, "required": ["url"]}},
             {"name": "play_youtube", "description": "Play a youtube video.", "parameters": {"type": "OBJECT", "properties": {"topic": {"type": "STRING"}}, "required": ["topic"]}},
             {"name": "build_code", "description": "Write code to a descriptively named file on the desktop.", "parameters": {"type": "OBJECT", "properties": {"language": {"type": "STRING"}, "file_extension": {"type": "STRING"}, "instruction": {"type": "STRING"}, "filename": {"type": "STRING", "description": "Descriptive snake_case filename (e.g. 'fibonacci_sequence.py')."}}, "required": ["language", "file_extension", "instruction"]}},
             {"name": "run_code", "description": "Runs the last generated script (or a specific Desktop code file) in a new Windows Command Prompt window and auto-fixes any runtime crash.", "parameters": {"type": "OBJECT", "properties": {"filename": {"type": "STRING", "description": "Optional filename on the Desktop (leave empty to run the last generated script)."}}}},
             {"name": "plan_project", "description": "Creates a detailed step-by-step engineering workflow and project blueprint text file on the Desktop.", "parameters": {"type": "OBJECT", "properties": {"project_topic": {"type": "STRING", "description": "The project name or engineering topic to create a blueprint for."}}, "required": ["project_topic"]}},
+            {"name": "set_system_setting", "description": "Directly changes Windows OS system settings without needing manual mouse clicks (supports 'power_mode' -> 'Best power efficiency'/'Balanced'/'Best performance', 'wifi' -> 'on'/'off', 'bluetooth' -> 'on'/'off', 'theme' -> 'dark'/'light', 'battery_saver' -> 'on'/'off', 'night_light' -> 'toggle').", "parameters": {"type": "OBJECT", "properties": {"setting": {"type": "STRING", "description": "Setting name: 'power_mode', 'wifi', 'bluetooth', 'theme', 'battery_saver', or 'night_light'."}, "value": {"type": "STRING", "description": "Target value (e.g. 'Best power efficiency', 'Balanced', 'Best performance', 'on', 'off', 'dark', 'light')."}}, "required": ["setting", "value"]}},
+            {"name": "click_ui_element", "description": "Finds and clicks/expands any visible Windows button, dropdown, checkbox, or toggle by its exact text label using Windows UI Automation (optionally selecting a dropdown item).", "parameters": {"type": "OBJECT", "properties": {"element_name": {"type": "STRING", "description": "Visible text label of the button or dropdown (e.g. 'Power mode', 'Bluetooth', 'Save')."}, "select_option": {"type": "STRING", "description": "Optional dropdown option to select after expanding (e.g. 'Best power efficiency')."}, "window_title": {"type": "STRING", "description": "Optional window title filter (e.g. 'Settings')."}}, "required": ["element_name"]}},
             {"name": "open_browser", "description": "Opens a new window of any web browser installed on this computer (leave browser_name empty to open the PC's default browser, or specify 'Firefox', 'Chrome', 'Edge', 'Brave', 'Vivaldi', 'Opera', etc.).", "parameters": {"type": "OBJECT", "properties": {"browser_name": {"type": "STRING", "description": "Optional browser name (e.g. 'Firefox', 'Chrome', 'Vivaldi', or empty for default browser)."}, "url": {"type": "STRING", "description": "Optional website URL to open."}}}},
             {"name": "list_installed_browsers", "description": "Lists all web browsers installed on this computer.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "list_open_windows", "description": "Lists all currently open desktop windows with numbers and states (Normal, Minimized, Maximized).", "parameters": {"type": "OBJECT", "properties": {}}},
@@ -308,7 +315,7 @@ class VectorLiveSystem:
             {"name": "press_key", "description": "Presses a single keyboard key (e.g. 'enter', 'tab', 'space', 'esc', 'up', 'down', 'left', 'right', 'backspace').", "parameters": {"type": "OBJECT", "properties": {"key": {"type": "STRING"}}, "required": ["key"]}},
             {"name": "press_hotkey", "description": "Presses a keyboard shortcut combination (e.g. 'ctrl+c', 'ctrl+v', 'alt+tab', 'win+d', 'alt+f4').", "parameters": {"type": "OBJECT", "properties": {"keys": {"type": "STRING"}}, "required": ["keys"]}},
             {"name": "click_mouse", "description": "Clicks the mouse at its current position ('left' or 'right').", "parameters": {"type": "OBJECT", "properties": {"button": {"type": "STRING"}}, "required": ["button"]}},
-            {"name": "click_at", "description": "Moves the mouse to exact screen coordinates (x, y) and clicks.", "parameters": {"type": "OBJECT", "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}}, "required": ["x", "y"]}},
+            {"name": "click_at", "description": "Moves the mouse to exact screen pixel coordinates (x, y) and clicks.", "parameters": {"type": "OBJECT", "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}}, "required": ["x", "y"]}},
             {"name": "scroll_screen", "description": "Scrolls the active window up (positive number like 500) or down (negative number like -500).", "parameters": {"type": "OBJECT", "properties": {"clicks": {"type": "INTEGER"}}, "required": ["clicks"]}},
             {"name": "read_clipboard", "description": "Reads the current text copied in the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "write_clipboard", "description": "Copies text into the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}}, "required": ["text"]}},
@@ -398,6 +405,12 @@ class VectorLiveSystem:
                 result = await asyncio.to_thread(self.fetchers.get_news_summary)
             elif name == "search_web":
                 result = await asyncio.to_thread(self.web.search_web, args.get("query"))
+            elif name == "open_url":
+                result = await asyncio.to_thread(
+                    self.web.open_url,
+                    args.get("url", ""),
+                    args.get("browser_name", ""),
+                )
             elif name == "play_youtube":
                 result = await asyncio.to_thread(self.web.play_youtube_video, args.get("topic"))
             elif name == "build_code":
@@ -412,6 +425,19 @@ class VectorLiveSystem:
                 result = await asyncio.to_thread(self.builder.run_code, args.get("filename", ""))
             elif name == "plan_project":
                 result = await asyncio.to_thread(self.builder.plan_project, args.get("project_topic", "New_Engineering_Project"))
+            elif name == "set_system_setting":
+                result = await asyncio.to_thread(
+                    self.controls.set_system_setting,
+                    args.get("setting", ""),
+                    args.get("value", ""),
+                )
+            elif name == "click_ui_element":
+                result = await asyncio.to_thread(
+                    self.controls.click_ui_element,
+                    args.get("element_name", ""),
+                    args.get("select_option", ""),
+                    args.get("window_title", ""),
+                )
             elif name == "open_browser":
                 result = await asyncio.to_thread(
                     self.controls.open_browser,
