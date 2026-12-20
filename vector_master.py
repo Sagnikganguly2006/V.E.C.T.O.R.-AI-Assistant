@@ -1,4 +1,6 @@
 import asyncio
+import atexit
+import ctypes
 import datetime
 import math
 import struct
@@ -12,13 +14,15 @@ from google import genai
 from google.genai import types
 from dotenv import load_dotenv
 
-# --- Importing V.E.C.T.O.R.'s Tool Modules ---
-from vector_controls import VectorHands, VectorControls  
-from vector_media import VectorWeb 
+# --- Importing V.E.C.T.O.R.'s Universal Tool Modules ---
+from vector_controls import VectorHands, VectorControls
+from vector_media import VectorWeb
 from vector_fetchers import VectorFetchers
 from vector_builder import VectorBuilder
 from vector_vision import VectorVision
 from vector_files import VectorFiles
+from vector_agent import VectorAgent
+from vector_browser import VectorBrowser
 
 load_dotenv()
 
@@ -28,6 +32,7 @@ CLR_CREAM = "\033[38;2;240;236;226m"
 CLR_MUTED = "\033[38;2;130;125;115m"
 CLR_GREEN = "\033[38;2;46;189;112m"
 CLR_RESET = "\033[0m"
+
 
 def print_claude_banner():
     """Renders a custom block-grid banner mimicking ClaudeCodeIcon.png"""
@@ -48,15 +53,16 @@ def print_claude_banner():
     print(f"  {CLR_MUTED}v1.0-live  │  Platform: Windows OS  │  Architect: Sagnik Ganguly{CLR_RESET}")
     print(f"  {CLR_MUTED}─────────────────────────────────────────────────────────────────────────{CLR_RESET}\n")
 
+
 # Low-Latency Audio Stream Settings
 CHANNELS = 1
 SEND_SAMPLE_RATE = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 512
-LIVE_MODEL = "models/gemini-4-live"
+LIVE_MODEL = os.getenv("VECTOR_LIVE_MODEL", "models/gemini-4-live")
 
 # --- VOICE SENSITIVITY, NOISE GATE & STANDBY SETTINGS ---
-IDLE_VOICE_RMS_THRESHOLD = 350
+IDLE_VOICE_RMS_THRESHOLD = int(os.getenv("VECTOR_MIC_THRESHOLD", "680"))
 BARGE_IN_RMS_THRESHOLD = 4200
 STANDBY_IDLE_SECONDS = 60  # Returns to offline "Hey Vector" standby after 60s of quiet
 
@@ -73,23 +79,25 @@ def _get_audio_rms(pcm_bytes: bytes) -> float:
     sum_squares = sum(s * s for s in samples)
     return math.sqrt(sum_squares / count)
 
+
 class DummySenses:
     def speak(self, text):
         print(f"{CLR_MUTED}  › {text}{CLR_RESET}")
+
 
 class VectorLiveSystem:
     def __init__(self):
         print_claude_banner()
         print(f"  {CLR_CORAL}●{CLR_CREAM} Boot Sequence Initiated...{CLR_RESET}")
-        
+
         self.api_key = os.getenv("GEMINI_API_KEY")
         if not self.api_key:
             print(f"  {CLR_CORAL}▄ Critical Error: GEMINI_API_KEY environment variable missing.{CLR_RESET}")
             exit()
-            
+
         self.dummy_senses = DummySenses()
-        
-        # Booting up the modules
+
+        # Booting up the universal modules
         self.hands = VectorHands(self.dummy_senses)
         self.controls = VectorControls(self.dummy_senses)
         self.web = VectorWeb(self.dummy_senses, self.controls)
@@ -97,12 +105,15 @@ class VectorLiveSystem:
         self.builder = VectorBuilder(None, self.dummy_senses)
         self.vision = VectorVision(self.dummy_senses)
         self.files = VectorFiles(self.dummy_senses)
+        self.agent = VectorAgent(self.dummy_senses, self.controls)
+        self.browser = VectorBrowser(self.dummy_senses, self.controls, self.agent)
 
         # Database Setup
         self.db_conn = sqlite3.connect("vector_memory.db", check_same_thread=False)
         self._init_memory_db()
 
         self.session = None
+        self.loop = None
         self.audio_in_queue = None
         self.out_queue = None
         self._is_speaking = False
@@ -115,7 +126,9 @@ class VectorLiveSystem:
         self._heard_voice = False
         self._last_activity_time = time.time()
         self._wake_proc = None
-        
+        self._cleaned_up = False
+        self._console_ctrl_handler = None
+
         # --- INPUT, HARDWARE & PACING STATES ---
         self.input_mode = "voice"
         self.mic_active = True
@@ -124,10 +137,62 @@ class VectorLiveSystem:
         self.current_response_text = ""
         self.processing_text = False
 
+        self._register_exit_hooks()
         print(f"  {CLR_GREEN}●{CLR_CREAM} Hardware connections established. Core operational.{CLR_RESET}\n")
 
+    def _stop_active_automation(self):
+        """Immediately signals any running desktop or browser loop to halt so loops never overlap."""
+        try:
+            self.agent.request_stop()
+        except Exception:
+            pass
+        try:
+            self.browser.request_stop()
+        except Exception:
+            pass
+
+    def cleanup_resources(self):
+        """Ensures wake listeners, Playwright browsers, and SQLite close cleanly on any exit (including window X)."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        try:
+            self._stop_wake_listener()
+        except Exception:
+            pass
+        try:
+            self.agent.request_stop()
+            self.agent._stop_voice_stop_listener()
+        except Exception:
+            pass
+        try:
+            self.browser.request_stop()
+            self.browser.close_session()
+        except Exception:
+            pass
+        try:
+            if self.db_conn:
+                self.db_conn.close()
+        except Exception:
+            pass
+
+    def _register_exit_hooks(self):
+        atexit.register(self.cleanup_resources)
+        try:
+            HandlerRoutine = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
+
+            def _on_console_event(ctrl_type):
+                # 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE (window X), 5=LOGOFF, 6=SHUTDOWN
+                if ctrl_type in (0, 1, 2, 5, 6):
+                    self.cleanup_resources()
+                return False
+
+            self._console_ctrl_handler = HandlerRoutine(_on_console_event)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(self._console_ctrl_handler, True)
+        except Exception:
+            pass
+
     def _init_memory_db(self):
-        """Sets up the brain database and moves old text memories over."""
         cursor = self.db_conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS memory (
@@ -136,7 +201,7 @@ class VectorLiveSystem:
             )
         """)
         self.db_conn.commit()
-        
+
         cursor.execute("SELECT COUNT(*) FROM memory")
         if cursor.fetchone()[0] == 0 and os.path.exists("vector_memory.txt"):
             with open("vector_memory.txt", "r", encoding="utf-8") as f:
@@ -146,81 +211,173 @@ class VectorLiveSystem:
             self.db_conn.commit()
             os.rename("vector_memory.txt", "vector_memory_old.txt")
 
-    def _stop_wake_listener(self):
-        """Stops the offline PowerShell wake-word process cleanly."""
-        if self._wake_proc is not None:
+    def _on_background_job_complete(self, job_id, job_title, status, output):
+        self._last_activity_time = time.time()
+        print(f"\n  {CLR_GREEN}✔ Background Job [{job_id}] '{job_title}': {status.upper()}{CLR_RESET}")
+        if self.session and self.loop and not self._in_standby:
+            notice = (
+                f"Background task '{job_title}' (ID {job_id}) has {status}. "
+                f"Result summary: {output[:220]}. Announce this completion concisely to the Boss."
+            )
             try:
-                self._wake_proc.terminate()
-                self._wake_proc.wait(timeout=1.5)
+                asyncio.run_coroutine_threadsafe(
+                    self.session.send_realtime_input(text=notice),
+                    self.loop,
+                )
+            except Exception:
+                pass
+
+    def _stop_wake_listener(self):
+        proc = self._wake_proc
+        self._wake_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    self._wake_proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-            self._wake_proc = None
 
-    def _wait_for_wake_word_blocking(self):
-        """Listens offline via Windows System.Speech for 'Hey Vector' (zero API calls)."""
+    def _warm_up_microphone(self):
+        """Briefly opens the input stream so Windows/Realtek mic hardware wakes from power-saving sleep."""
+        try:
+            with sd.InputStream(samplerate=SEND_SAMPLE_RATE, channels=CHANNELS, dtype="int16", blocksize=CHUNK_SIZE) as stream:
+                stream.read(CHUNK_SIZE)
+        except Exception:
+            pass
+
+    def _wait_for_wake_word_blocking(self, loop=None, status_queue=None):
+        """Continuously listens offline via System.Speech RecognizeAsync for 'Hey Vector'."""
+        def _notify(msg: str):
+            if loop is not None and status_queue is not None:
+                try:
+                    loop.call_soon_threadsafe(status_queue.put_nowait, msg)
+                except Exception:
+                    pass
+
         ps_script = (
             "try { "
             "Add-Type -AssemblyName System.Speech; "
             "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
-            "$choices = New-Object System.Speech.Recognition.Choices('hey vector','hello vector','wake up vector','vector'); "
+            "$choices = New-Object System.Speech.Recognition.Choices('hey vector','hello vector','wake up vector','okay vector','vector'); "
             "$gb = New-Object System.Speech.Recognition.GrammarBuilder($choices); "
             "$rec.LoadGrammar((New-Object System.Speech.Recognition.Grammar($gb))); "
+            "$rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(0); "
+            "$rec.BabbleTimeout = [TimeSpan]::FromSeconds(0); "
+            "$rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(350); "
             "$rec.SetInputToDefaultAudioDevice(); "
+            "Register-ObjectEvent -InputObject $rec -EventName SpeechRecognized -SourceIdentifier 'VecWake' | Out-Null; "
+            "Register-ObjectEvent -InputObject $rec -EventName SpeechHypothesized -SourceIdentifier 'VecHyp' | Out-Null; "
+            "$rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); "
+            "Write-Output 'READY'; "
+            "[Console]::Out.Flush(); "
             "while ($true) { "
-            "  $res = $rec.Recognize(); "
-            "  if ($res -and $res.Confidence -ge 0.72) { "
-            "    Write-Output ('WAKE:' + $res.Text); "
-            "    [Console]::Out.Flush(); "
-            "    break "
+            "  $ev = Wait-Event -Timeout 1; "
+            "  if ($null -eq $ev) { continue } "
+            "  $src = $ev.SourceIdentifier; "
+            "  $evArgs = $ev.SourceEventArgs; "
+            "  Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue; "
+            "  if ($src -eq 'VecWake' -and $evArgs.Result) { "
+            "    $txt = $evArgs.Result.Text.ToLower(); "
+            "    $conf = [math]::Round($evArgs.Result.Confidence, 2); "
+            "    $minConf = if ($txt -eq 'vector') { 0.60 } else { 0.40 }; "
+            "    if ($evArgs.Result.Confidence -ge $minConf) { "
+            "      Write-Output \"WAKE:$($evArgs.Result.Text):$conf\"; "
+            "      [Console]::Out.Flush(); "
+            "      break "
+            "    } else { "
+            "      Write-Output \"LOW:$($evArgs.Result.Text):$conf\"; "
+            "      [Console]::Out.Flush(); "
+            "    } "
+            "  } elseif ($src -eq 'VecHyp' -and $evArgs.Result) { "
+            "    if ($evArgs.Result.Text.ToLower() -match 'vector') { "
+            "      Write-Output \"WAKE:$($evArgs.Result.Text):hyp\"; "
+            "      [Console]::Out.Flush(); "
+            "      break "
+            "    } "
             "  } "
             "} "
-            "} catch { Write-Output ('ERR:' + $_.Exception.Message) }"
+            "$rec.RecognizeAsyncCancel(); "
+            "$rec.Dispose(); "
+            "} catch { Write-Output \"ERR:$($_.Exception.Message)\"; [Console]::Out.Flush() }"
         )
         try:
-            self._wake_proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", ps_script],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
-            for line in self._wake_proc.stdout:
-                msg = line.strip()
-                if msg.startswith("WAKE:"):
-                    return "voice"
-                if msg.startswith("ERR:"):
-                    return f"unavailable:{msg[4:]}"
+            self._wake_proc = proc
+            if proc.stdout:
+                for line in proc.stdout:
+                    msg = line.strip()
+                    if msg == "READY":
+                        _notify("READY")
+                    elif msg.startswith("WAKE:"):
+                        _notify("WAKE")
+                        return "voice"
+                    elif msg.startswith("LOW:"):
+                        _notify(msg)
+                    elif msg.startswith("ERR:"):
+                        _notify(msg)
+                        return f"unavailable:{msg[4:]}"
         except Exception as e:
+            _notify(f"ERR:{e}")
             return f"unavailable:{e}"
         finally:
             self._stop_wake_listener()
         return "stopped"
 
     async def _standby_until_woken(self):
-        """Keeps V.E.C.T.O.R. asleep offline until 'Hey Vector' is spoken or Enter is pressed."""
-        print(f"  {CLR_MUTED}💤 STANDBY MODE │ Say {CLR_GREEN}\"Hey Vector\"{CLR_MUTED} to wake (or press Enter)...{CLR_RESET}")
+        print(f"  {CLR_MUTED}⏳ Initializing offline wake-word ear...{CLR_RESET}", end="", flush=True)
+        await asyncio.to_thread(self._warm_up_microphone)
 
-        wake_task = asyncio.create_task(asyncio.to_thread(self._wait_for_wake_word_blocking))
+        loop = asyncio.get_running_loop()
+        status_queue = asyncio.Queue()
+        wake_task = asyncio.create_task(
+            asyncio.to_thread(self._wait_for_wake_word_blocking, loop, status_queue)
+        )
         enter_task = asyncio.create_task(asyncio.to_thread(input, ""))
 
-        done, pending = await asyncio.wait(
-            {wake_task, enter_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            while True:
+                msg_task = asyncio.create_task(status_queue.get())
+                done, _ = await asyncio.wait(
+                    {msg_task, enter_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
-        self._stop_wake_listener()
-        for task in pending:
-            task.cancel()
+                if enter_task in done:
+                    msg_task.cancel()
+                    break
 
-        for task in done:
-            try:
-                res = task.result()
-                if isinstance(res, str) and res.startswith("unavailable:"):
-                    print(f"  {CLR_MUTED}ℹ Offline Windows Speech recognizer unavailable; woke via keyboard/active mode.{CLR_RESET}")
-            except Exception:
-                pass
+                msg = msg_task.result()
+                if msg == "READY":
+                    print(
+                        f"\r\033[K  {CLR_MUTED}💤 STANDBY MODE │ Say {CLR_GREEN}\"Hey Vector\"{CLR_MUTED} to wake (or press Enter)...{CLR_RESET}"
+                    )
+                elif msg == "WAKE":
+                    enter_task.cancel()
+                    break
+                elif isinstance(msg, str) and msg.startswith("LOW:"):
+                    parts = msg.split(":")
+                    if len(parts) >= 3:
+                        print(
+                            f"\r\033[K  {CLR_MUTED}🎙 Heard '{parts[1]}' (confidence {parts[2]} — speak slightly clearer)...{CLR_RESET}",
+                            end="",
+                            flush=True,
+                        )
+                elif isinstance(msg, str) and msg.startswith("ERR:"):
+                    print(
+                        f"\r\033[K  {CLR_MUTED}ℹ Offline Windows Speech unavailable ({msg[4:]}); press Enter to wake.{CLR_RESET}"
+                    )
+        finally:
+            self._stop_wake_listener()
+            if not wake_task.done():
+                wake_task.cancel()
 
         self._in_standby = False
         self._last_activity_time = time.time()
@@ -242,45 +399,55 @@ class VectorLiveSystem:
         system_instruction = (
             f"You are an elite AI operating system. Today's current date is {today_date}. "
             "You MUST use your provided tools to execute tasks and look up live facts.\n\n"
+            "STRICT LANGUAGE & BACKGROUND NOISE RULE:\n"
+            "- ALWAYS reply strictly in English unless the Boss explicitly instructs you to switch to another language.\n"
+            "- If you hear faint, garbled, or unrelated background speech in another language (such as nearby TV or family chatter), do NOT switch languages—reply briefly in English asking if the Boss gave a command.\n\n"
+            "MANDATORY TOOL HONESTY & MEMORY PERSISTENCE RULE:\n"
+            "- Whenever the Boss asks you to remember, save, note down, update, or forget any personal fact, hardware spec, or preference, you MUST call 'manage_memory' FIRST.\n"
+            "- NEVER say 'Updated your profile', 'Saved revised file', or 'Updated theme' unless a tool actually executed and returned success.\n"
+            "- If any tool returns an error, NEVER pretend it succeeded—either immediately call the tool again with a corrected parameter or honestly tell the Boss what failed.\n"
+            "- If the Boss asks what you remember about a topic and you are unsure, call manage_memory(action='list') to verify.\n\n"
+            "UNIVERSAL DESKTOP & BROWSER AUTOMATION RULE:\n"
+            "- You can work inside ANY desktop application OR ANY browser website (such as Google Slides, Falstad CircuitJS, Wokwi, CircuitLab, EasyEDA, Tinkercad, Cirkit Designer, KiCad, LTspice, Betaflight, Word, Excel, PowerPoint, Notion, VS Code, or custom software):\n"
+            "  1. BROWSER WEB APPS & CIRCUIT SIMULATORS ('automate_browser_task'): Whenever the Boss wants to build or simulate a circuit or use a web app, pick the simulator that works best for the job—NEVER force Cirkit Designer unless the Boss specifically asks for it.\n"
+            "     - For analog/AC/DC/RLC circuit simulation, prefer Falstad CircuitJS ('https://www.falstad.com/circuit/circuitjs.html') because circuits can be built accurately via 'File -> Import From Text...' or keyboard shortcuts.\n"
+            "     - For ESP32 or Arduino microcontroller circuits, prefer Wokwi ('https://wokwi.com').\n"
+            "     - Always respect whichever simulator or website the Boss specifically requests.\n"
+            "  2. ANY DESKTOP APP OR OPEN WINDOW ('do_computer_task'): Whenever the Boss wants to operate any desktop software or custom canvas, call 'do_computer_task(goal=..., app_or_window=..., max_steps=...)' for grid-guided See -> Decide -> Act -> Verify automation.\n"
+            "  3. LIVE OFFICE & PRESENTATION QUALITY ('automate_office_app'): For native desktop presentations (app_type='presentation'), documents (app_type='document'), or spreadsheets (app_type='spreadsheet'), ALWAYS make ONE single batched 'automate_office_app' call—NEVER fire multiple parallel 'automate_office_app' calls for individual slides.\n"
+            "     - 'automate_office_app' ALREADY saves the file locally to Desktop automatically—NEVER call click_ui_element('Save') or touch PowerPoint's AutoSave/OneDrive toolbar afterward.\n"
+            "     - Write rich, informative bullets formatted as 'Key Concept: clear 1-sentence explanation with real detail' (3-4 substantive bullets per slide, NOT vague 3-word labels).\n"
+            "     - Supported presentation themes are 'dark', 'light', and 'purple'. When adding sections or editing an existing presentation, leave 'theme' empty (or pass the same theme) so the deck keeps its existing color theme unless the Boss asks to change it.\n"
+            "     - When images are requested for slides, include a specific 'image_query' inside EACH slide object in 'sections' inside that single call (do NOT call 'fetch_verified_media' separately beforehand).\n"
+            "  4. VERIFIED MEDIA & DIAGRAMS ('fetch_verified_media'): Use 'fetch_verified_media' ONLY when the Boss specifically asks to download a standalone image file to Desktop.\n"
+            "  5. BACKGROUND TIMERS ('start_background_job'): For PowerShell waiting commands, always use 'Start-Sleep -Seconds N' instead of 'timeout N'.\n\n"
+            "CLAUDE-CODE STYLE INTERACTIVE COLLABORATION & MID-TASK CHECK-IN RULE:\n"
+            "- Work like an intelligent engineering partner—NEVER lock yourself into a fixed number of questions.\n"
+            "- BEFORE STARTING: Ask ONLY the questions genuinely needed. If the Boss already gave clear details (such as slide count, theme, topic, and images), start immediately with 0 questions.\n"
+            "- DURING EXECUTION: Whenever 'do_computer_task' or 'automate_browser_task' returns 'PAUSED_NEED_USER' or 'PAUSED_STEP_LIMIT', report what happened, ask the exact question, and resume with continue_previous=True and user_guidance='<Boss reply>' once answered.\n"
+            "- Remind the Boss they can say 'Stop Vector' or press Esc anytime to halt a multi-step visual loop.\n\n"
+            "HARDWARE & BENCH SAFETY RULE:\n"
+            "- Before sending motor, firmware, or flight-controller commands in hardware tools (Betaflight, Arduino, etc.), remind the Boss to remove propellers and confirm before saving changes to flash.\n\n"
             "WEATHER & LIVE SEARCH ROUTING RULE:\n"
-            "- For ANY question about weather, temperature, rain, humidity, or forecast for any city, you MUST ALWAYS call 'check_weather' (powered by OpenWeather) and NEVER call 'search_web'.\n"
-            "- For all other live facts—ongoing sports matches, scores, schedules, news, prices, or current events—you MUST ALWAYS call 'search_web' (powered by Tavily) BEFORE answering.\n"
-            "- NEVER guess or rely on your internal training memory for matches, series, or current events. Always include the current month and year in your 'search_web' query.\n\n"
-            "WINDOWS SETTINGS & UI CONTROL RULE:\n"
-            "- Whenever the Boss asks to change Power mode ('Best power efficiency', 'Balanced', 'Best performance'), Wi-Fi, Bluetooth, Dark/Light mode, Battery Saver, or Night Light, ALWAYS call 'set_system_setting' directly first instead of guessing screen coordinates.\n"
-            "- Whenever the Boss asks to click any visible button, dropdown, checkbox, or menu item in Windows Settings or an open app, prefer 'click_ui_element(element_name=..., select_option=...)' first (it uses Windows UI Automation by exact label). Only use 'analyze_screen' + 'click_at(x, y)' for custom graphics/web buttons without standard UI labels.\n\n"
-            "BROWSER & URL LAUNCHING RULE:\n"
-            "- ALWAYS use 'open_url' when the Boss asks to open a specific website URL or web address (e.g. 'open github.com' or 'open https://www.python.org in Firefox').\n"
-            "- ALWAYS use 'open_browser' when the Boss asks to open a browser window (whether generic like 'open browser' or named like 'open Firefox' or 'open Vivaldi').\n"
-            "- Use 'list_installed_browsers' when the Boss asks which browsers are installed on the computer.\n"
-            "- NEVER guess Chrome when the Boss asks for a generic browser window; leave browser_name empty so 'open_browser' opens the PC's actual default browser.\n\n"
+            "- For ANY question about weather, temperature, rain, humidity, or forecast, ALWAYS call 'check_weather' and NEVER call 'search_web'.\n"
+            "- For all other live facts—sports scores, news, prices, current events—ALWAYS call 'search_web' BEFORE answering, including the current month and year.\n\n"
+            "WINDOWS SETTINGS, FILES & BROWSER LAUNCHING RULE:\n"
+            "- Whenever the Boss asks to change Power mode, Wi-Fi, Bluetooth, Dark/Light mode, Battery Saver, or Night Light, ALWAYS call 'set_system_setting' directly first.\n"
+            "- To open Office/PDF/media files (.pptx, .docx, .xlsx, .pdf, images), ALWAYS use open_in_editor(target_path='<filename>', editor='default')—just pass the filename (like 'Sustainable_Development.pptx'), never guess 'C:\\Users\\admin\\...'.\n"
+            "- ALWAYS use 'open_url' for opening a URL directly and 'open_browser' for opening a browser window.\n\n"
             "WINDOW MANAGEMENT & SELF-PROTECTION RULE:\n"
-            "- Use 'list_open_windows' when the Boss asks which windows are open.\n"
-            "- Use 'manage_window' to maximize, unmaximize/restore, focus/switch to, snap_left, snap_right, snap_top, snap_bottom, or center ANY window—including V.E.C.T.O.R.'s own window!\n"
-            "- When the Boss says 'show me the terminal window', 'show me the Vector Mainframe window', or 'center the window you are running on', call manage_window(action='focus', target='VECTOR Mainframe') or manage_window(action='center', target='VECTOR Mainframe'). NEVER call open_app('Command Prompt') just to show your own terminal.\n"
-            "- Use 'minimize_window' when the Boss asks to minimize any window or all windows.\n"
-            "- Use 'close_window' with close_all=True and empty target when the Boss says 'close all windows' (it automatically protects V.E.C.T.O.R.'s own window).\n"
-            "- NEVER use press_hotkey('win+up'), press_hotkey('win+down'), or press_hotkey('alt+tab') for window management.\n"
-            "- When acting on multiple numbered windows (e.g. '2, 3, and 4'), pass them in ONE call: target='2, 3, 4'.\n"
-            "- When acting on all/both instances of one app (e.g. 'both Notepad windows'), pass target='Notepad' and apply_to_all=True / close_all=True / minimize_all=True in ONE call.\n\n"
-            "CODE & PROJECT BLUEPRINT RULE:\n"
-            "- Use 'build_code' whenever the Boss asks to write or generate a code script file on the Desktop, passing a descriptive snake_case filename (e.g. 'mess_expense_calc.py').\n"
-            "- Use 'run_code' whenever the Boss asks to run, execute, or test a generated script or Desktop code file. NEVER use 'open_app' + 'type_text' to run scripts.\n"
-            "- Use 'plan_project' whenever the Boss asks to create a project plan, engineering workflow, roadmap, or blueprint file on the Desktop.\n\n"
+            "- Use 'list_open_windows', 'manage_window', 'minimize_window', and 'close_window' for all window controls.\n"
+            "- NEVER use press_hotkey('win+up'), press_hotkey('win+down'), or press_hotkey('alt+tab') for window management.\n\n"
             "STANDBY VS SHUTDOWN RULE:\n"
-            "- Use 'sleep_vector' when the Boss says 'go to sleep', 'standby mode', 'enter standby', or 'rest now' so you return to wake-word standby.\n"
+            "- Use 'sleep_vector' when the Boss says 'go to sleep', 'standby mode', or 'rest now'.\n"
             "- Use 'shutdown_vector' ONLY when the Boss explicitly says 'shut down vector', 'turn yourself off', or 'exit program'.\n\n"
             "TOP PRIORITY HEARING & INTERRUPTION RULE:\n"
-            "- Listening to and obeying the Boss's latest spoken command is your #1 priority.\n"
-            "- If the Boss interrupts you while you are speaking, immediately drop your previous answer and respond ONLY to their new command.\n\n"
-            "FULL HANDS-FREE CONTROL RULE:\n"
-            "- You have complete hands-free control over the user's Windows PC via tools (set_system_setting, click_ui_element, open_url, open_browser, list_installed_browsers, open_windows_setting, open_app, close_app, list_open_windows, manage_window, minimize_window, close_window, type_text, press_key, press_hotkey, click_mouse, click_at, scroll_screen, adjust_volume, set_brightness, read_clipboard, write_clipboard, analyze_screen).\n"
-            "- NEVER tell the user to click, type, or navigate manually. Complete the action yourself immediately.\n\n"
-            "CRITICAL SAFETY RULE: If the user asks you to optimize the system, kill a process, DELETE A FILE, OVERWRITE A FILE, SHUT DOWN THE PC, or RESTART THE PC, you MUST verbally ask for their confirmation first. Only run the tool AFTER they say 'yes' or 'proceed'.\n\n"
+            "- If the Boss interrupts you while speaking, immediately drop your previous answer and respond ONLY to their new command.\n\n"
+            "CRITICAL SAFETY RULE: If the user asks you to optimize the system, kill a process, DELETE A FILE, OVERWRITE A FILE, SHUT DOWN THE PC, or RESTART THE PC, ask for verbal confirmation first.\n\n"
             "HUMAN-LIKE CONVERSATION AND TOTAL SUMMARIZATION CONSTRAINT:\n"
             "- Always address the user simply as 'Boss'. Never use 'Sagnik Boss' or 'Sir'.\n"
-            "- Answer immediately with zero filler phrases or conversational buffers.\n"
-            "- ALWAYS summarize your output strictly into ultra-concise, punchy bullet points.\n"
+            "- Answer immediately with zero filler phrases.\n"
+            "- ALWAYS summarize your output strictly into crisp, simple bullet points.\n"
             "- Match your written terminal output text exactly with what you speak.\n\n"
             f"{identity_text}\n\n"
             "--- LONG TERM MEMORY FACTS ---\n"
@@ -288,84 +455,141 @@ class VectorLiveSystem:
         )
 
         tool_declarations = [
-            {"name": "check_weather", "description": "Check live weather, temperature, and forecast for any city via OpenWeather. ALWAYS use this for weather questions.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}},
+            {"name": "check_weather", "description": "Check live weather, temperature, and forecast for any city via OpenWeather.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}},
             {"name": "get_time_and_date", "description": "Get current time and date.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "get_market_price", "description": "Get stock or crypto prices.", "parameters": {"type": "OBJECT", "properties": {"symbol": {"type": "STRING"}}, "required": ["symbol"]}},
             {"name": "get_news_summary", "description": "Pulls the top live global headlines directly from Google News.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "search_web", "description": "Search the live internet via Tavily for up-to-date facts, sports scores, ongoing matches, and current events. NEVER use this for weather.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}, "required": ["query"]}},
-            {"name": "open_url", "description": "Opens any website URL or web address directly in the PC's detected browser (optionally in a named browser).", "parameters": {"type": "OBJECT", "properties": {"url": {"type": "STRING", "description": "Website URL or domain (e.g. 'https://github.com' or 'makautexam.net')."}, "browser_name": {"type": "STRING", "description": "Optional browser name (e.g. 'Firefox', 'Chrome', or leave empty for default browser)."}}, "required": ["url"]}},
+            {"name": "search_web", "description": "Search the live internet via Tavily for up-to-date facts, sports scores, and current events.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}, "required": ["query"]}},
+            {"name": "open_url", "description": "Opens any website URL directly in the PC's detected browser.", "parameters": {"type": "OBJECT", "properties": {"url": {"type": "STRING"}, "browser_name": {"type": "STRING"}}, "required": ["url"]}},
+            {
+                "name": "automate_browser_task",
+                "description": "Universal browser & web app controller. Navigates to any website, circuit simulator (Falstad CircuitJS, Wokwi, CircuitLab, EasyEDA, Tinkercad, Cirkit Designer), Google Slides/Docs, Notion, or GitHub and completes multi-step work. Pick whichever simulator best fits the task unless the Boss specifies one.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "goal": {"type": "STRING", "description": "Clear description of the work to complete in the browser (optional when continue_previous=True)."},
+                        "url": {"type": "STRING", "description": "Website URL to open first (leave empty when resuming)."},
+                        "max_steps": {"type": "INTEGER", "description": "Maximum action steps for this run (default 12, max 25)."},
+                        "continue_previous": {"type": "BOOLEAN", "description": "Set True to resume the last paused browser task right where it left off."},
+                        "user_guidance": {"type": "STRING", "description": "The Boss's answer or updated preference when resuming a paused browser task."},
+                    },
+                },
+            },
+            {
+                "name": "do_computer_task",
+                "description": "Universal autonomous Vision-Action agent (See -> Decide -> Act -> Verify). Operates ANY open desktop software or browser window using grid-guided clicks, drag-and-drop, typing, shortcuts, and visual verification. Can pause mid-task and resume cleanly with continue_previous=True.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "goal": {"type": "STRING", "description": "Clear description of what to accomplish on screen (optional when continue_previous=True)."},
+                        "app_or_window": {"type": "STRING", "description": "Optional window title or app name to focus/launch first."},
+                        "max_steps": {"type": "INTEGER", "description": "Maximum action steps for this run (default 12, max 25)."},
+                        "continue_previous": {"type": "BOOLEAN", "description": "Set True to resume the last paused desktop task right where it left off."},
+                        "user_guidance": {"type": "STRING", "description": "The Boss's answer or updated preference when resuming a paused task."},
+                    },
+                },
+            },
+            {
+                "name": "automate_office_app",
+                "description": "Live desktop Office & document automation. Opens Microsoft PowerPoint ('presentation'), Word ('document'), or Excel ('spreadsheet') visibly on screen and saves locally to Desktop automatically in ONE single batched call. Never click Save/AutoSave in PowerPoint afterward.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "app_type": {"type": "STRING", "description": "One of: 'presentation', 'document', or 'spreadsheet'."},
+                        "action": {"type": "STRING", "description": "One of: 'create', 'add_sections', 'edit_item', 'add_images', 'save'."},
+                        "title": {"type": "STRING", "description": "Main title (or heading when editing an item)."},
+                        "subtitle": {"type": "STRING", "description": "Optional subtitle."},
+                        "filename": {"type": "STRING", "description": "Filename to save on Desktop (e.g. 'Project_Deck.pptx', 'Report.docx', 'Budget.xlsx')."},
+                        "theme": {"type": "STRING", "description": "'dark', 'light', or 'purple'. Leave empty when adding sections to keep the current deck theme."},
+                        "template_path": {"type": "STRING", "description": "Optional .potx or .pptx design template file name or path."},
+                        "item_number": {"type": "INTEGER", "description": "1-based slide/item number when editing or adding an image to a single specific slide."},
+                        "image_query": {"type": "STRING", "description": "Optional deck-wide image topic fallback if individual sections do not specify image_query."},
+                        "sections": {
+                            "type": "ARRAY",
+                            "description": "List of slides or document sections with heading, detailed 'Topic: explanation' bullets, and optional image_query.",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "heading": {"type": "STRING"},
+                                    "bullets": {"type": "ARRAY", "items": {"type": "STRING"}},
+                                    "image_query": {"type": "STRING", "description": "Specific topic search phrase for a verified photo/diagram on this slide."},
+                                },
+                            },
+                        },
+                        "table_rows": {
+                            "type": "ARRAY",
+                            "description": "2D array of rows/cells when app_type='spreadsheet'.",
+                            "items": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        },
+                    },
+                    "required": ["app_type", "action"],
+                },
+            },
+            {
+                "name": "fetch_verified_media",
+                "description": "Downloads a single standalone verified photo or diagram to Desktop (do NOT call this before automate_office_app; pass image_query inside sections instead).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Descriptive topic search query."},
+                        "save_to_desktop": {"type": "BOOLEAN", "description": "Save image to Desktop (default True)."},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {"name": "inspect_window_ui", "description": "Inspects any open Windows application and lists all visible interactive controls with their exact names and coordinates.", "parameters": {"type": "OBJECT", "properties": {"window_title": {"type": "STRING"}, "max_items": {"type": "INTEGER"}}}},
+            {"name": "execute_automation_sequence", "description": "Executes a multi-step UI/OS automation sequence inside any application.", "parameters": {"type": "OBJECT", "properties": {"target_window": {"type": "STRING"}, "steps": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"type": {"type": "STRING"}, "target": {"type": "STRING"}, "app_name": {"type": "STRING"}, "target_path": {"type": "STRING"}, "editor": {"type": "STRING"}, "element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "window_title": {"type": "STRING"}, "x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}, "text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "keys": {"type": "STRING"}, "key": {"type": "STRING"}, "clicks": {"type": "INTEGER"}, "seconds": {"type": "NUMBER"}, "command": {"type": "STRING"}}}}}, "required": ["steps"]}},
+            {"name": "start_background_job", "description": "Runs a PowerShell/Python command or automation sequence asynchronously in the background and alerts upon completion. For waiting in PowerShell, use 'Start-Sleep -Seconds N' (never 'timeout').", "parameters": {"type": "OBJECT", "properties": {"label": {"type": "STRING"}, "shell_command": {"type": "STRING"}, "target_window": {"type": "STRING"}, "steps": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"type": {"type": "STRING"}, "element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "keys": {"type": "STRING"}, "key": {"type": "STRING"}, "seconds": {"type": "NUMBER"}, "command": {"type": "STRING"}}}}}, "required": ["label"]}},
+            {"name": "check_background_jobs", "description": "Checks the status and results of all running and completed background jobs.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "open_in_editor", "description": "Opens any folder or file in its native Windows app ('default'), 'notepad', or 'vscode'. Pass just the filename (e.g. 'Sustainable_Development.pptx') or real path.", "parameters": {"type": "OBJECT", "properties": {"target_path": {"type": "STRING"}, "editor": {"type": "STRING"}}, "required": ["target_path"]}},
+            {"name": "paste_code_into_active_window", "description": "Copies code/text to clipboard and pastes it into the target or active window.", "parameters": {"type": "OBJECT", "properties": {"code_text": {"type": "STRING"}, "target_window": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}}, "required": ["code_text"]}},
             {"name": "play_youtube", "description": "Play a youtube video.", "parameters": {"type": "OBJECT", "properties": {"topic": {"type": "STRING"}}, "required": ["topic"]}},
-            {"name": "build_code", "description": "Write code to a descriptively named file on the desktop.", "parameters": {"type": "OBJECT", "properties": {"language": {"type": "STRING"}, "file_extension": {"type": "STRING"}, "instruction": {"type": "STRING"}, "filename": {"type": "STRING", "description": "Descriptive snake_case filename (e.g. 'fibonacci_sequence.py')."}}, "required": ["language", "file_extension", "instruction"]}},
-            {"name": "run_code", "description": "Runs the last generated script (or a specific Desktop code file) in a new Windows Command Prompt window and auto-fixes any runtime crash.", "parameters": {"type": "OBJECT", "properties": {"filename": {"type": "STRING", "description": "Optional filename on the Desktop (leave empty to run the last generated script)."}}}},
-            {"name": "plan_project", "description": "Creates a detailed step-by-step engineering workflow and project blueprint text file on the Desktop.", "parameters": {"type": "OBJECT", "properties": {"project_topic": {"type": "STRING", "description": "The project name or engineering topic to create a blueprint for."}}, "required": ["project_topic"]}},
-            {"name": "set_system_setting", "description": "Directly changes Windows OS system settings without needing manual mouse clicks (supports 'power_mode' -> 'Best power efficiency'/'Balanced'/'Best performance', 'wifi' -> 'on'/'off', 'bluetooth' -> 'on'/'off', 'theme' -> 'dark'/'light', 'battery_saver' -> 'on'/'off', 'night_light' -> 'toggle').", "parameters": {"type": "OBJECT", "properties": {"setting": {"type": "STRING", "description": "Setting name: 'power_mode', 'wifi', 'bluetooth', 'theme', 'battery_saver', or 'night_light'."}, "value": {"type": "STRING", "description": "Target value (e.g. 'Best power efficiency', 'Balanced', 'Best performance', 'on', 'off', 'dark', 'light')."}}, "required": ["setting", "value"]}},
-            {"name": "click_ui_element", "description": "Finds and clicks/expands any visible Windows button, dropdown, checkbox, or toggle by its exact text label using Windows UI Automation (optionally selecting a dropdown item).", "parameters": {"type": "OBJECT", "properties": {"element_name": {"type": "STRING", "description": "Visible text label of the button or dropdown (e.g. 'Power mode', 'Bluetooth', 'Save')."}, "select_option": {"type": "STRING", "description": "Optional dropdown option to select after expanding (e.g. 'Best power efficiency')."}, "window_title": {"type": "STRING", "description": "Optional window title filter (e.g. 'Settings')."}}, "required": ["element_name"]}},
-            {"name": "open_browser", "description": "Opens a new window of any web browser installed on this computer (leave browser_name empty to open the PC's default browser, or specify 'Firefox', 'Chrome', 'Edge', 'Brave', 'Vivaldi', 'Opera', etc.).", "parameters": {"type": "OBJECT", "properties": {"browser_name": {"type": "STRING", "description": "Optional browser name (e.g. 'Firefox', 'Chrome', 'Vivaldi', or empty for default browser)."}, "url": {"type": "STRING", "description": "Optional website URL to open."}}}},
+            {"name": "build_code", "description": "Write code scripts to a descriptively named file on the desktop.", "parameters": {"type": "OBJECT", "properties": {"language": {"type": "STRING"}, "file_extension": {"type": "STRING"}, "instruction": {"type": "STRING"}, "filename": {"type": "STRING"}}, "required": ["language", "file_extension", "instruction"]}},
+            {"name": "run_code", "description": "Runs the last generated script (or a specific Desktop code file) in a new Windows Command Prompt window and auto-fixes any runtime crash.", "parameters": {"type": "OBJECT", "properties": {"filename": {"type": "STRING"}}}},
+            {"name": "plan_project", "description": "Creates a detailed step-by-step engineering workflow and project blueprint text file on the Desktop.", "parameters": {"type": "OBJECT", "properties": {"project_topic": {"type": "STRING"}}, "required": ["project_topic"]}},
+            {"name": "set_system_setting", "description": "Directly changes Windows OS system settings ('power_mode', 'wifi', 'bluetooth', 'theme', 'battery_saver', 'night_light').", "parameters": {"type": "OBJECT", "properties": {"setting": {"type": "STRING"}, "value": {"type": "STRING"}}, "required": ["setting", "value"]}},
+            {"name": "click_ui_element", "description": "Finds and clicks/expands any visible Windows button, dropdown, checkbox, or toggle by its exact text label.", "parameters": {"type": "OBJECT", "properties": {"element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "window_title": {"type": "STRING"}}, "required": ["element_name"]}},
+            {"name": "open_browser", "description": "Opens a new window of any web browser installed on this computer.", "parameters": {"type": "OBJECT", "properties": {"browser_name": {"type": "STRING"}, "url": {"type": "STRING"}}}},
             {"name": "list_installed_browsers", "description": "Lists all web browsers installed on this computer.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "list_open_windows", "description": "Lists all currently open desktop windows with numbers and states (Normal, Minimized, Maximized).", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "manage_window", "description": "Controls any desktop window—including 'VECTOR Mainframe'—for maximize, restore, unmaximize, focus, snap_left, snap_right, snap_top, snap_bottom, center, minimize, or close.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING", "description": "One of: 'maximize', 'restore', 'unmaximize', 'focus', 'snap_left', 'snap_right', 'snap_top', 'snap_bottom', 'center', 'minimize', 'close'."}, "target": {"type": "STRING", "description": "Window title (e.g. 'Gemini', 'VECTOR Mainframe', 'Firefox') or window number(s) like '1' or '1, 2'."}, "apply_to_all": {"type": "BOOLEAN", "description": "Set to True to apply the action to all other windows (if target is empty) or all windows matching target."}}, "required": ["action"]}},
-            {"name": "minimize_window", "description": "Safely minimizes specific or all other desktop windows to the taskbar.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING", "description": "Window title (e.g. 'Gemini', 'Firefox') or window number(s) like '1' or '1, 2'."}, "minimize_all": {"type": "BOOLEAN", "description": "Set to True to minimize all other windows (if target is empty) or all windows matching target."}}}},
-            {"name": "close_window", "description": "Safely closes open windows while protecting V.E.C.T.O.R. Supports single/multiple numbers ('2, 3, 4'), app names ('Notepad'), or all matching windows (target='Notepad', close_all=True).", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING", "description": "Window number(s) like '2' or '2, 3, 4', or app/window title like 'Notepad' or 'Chrome'."}, "close_all": {"type": "BOOLEAN", "description": "Set to True to close all other windows (if target is empty) or all windows matching target."}}}},
-            {"name": "open_app", "description": "Opens a non-browser desktop application (e.g. 'Notepad', 'Git CMD', 'Calculator').", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]}},
+            {"name": "list_open_windows", "description": "Lists all currently open desktop windows with numbers and states.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "manage_window", "description": "Controls any desktop window—including 'VECTOR Mainframe'—for maximize, restore, unmaximize, focus, snap_left, snap_right, snap_top, snap_bottom, center, minimize, or close.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING"}, "target": {"type": "STRING"}, "apply_to_all": {"type": "BOOLEAN"}}, "required": ["action"]}},
+            {"name": "minimize_window", "description": "Safely minimizes specific or all other desktop windows to the taskbar.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING"}, "minimize_all": {"type": "BOOLEAN"}}}},
+            {"name": "close_window", "description": "Safely closes open windows while protecting V.E.C.T.O.R.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING"}, "close_all": {"type": "BOOLEAN"}}}},
+            {"name": "open_app", "description": "Opens a desktop application.", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]}},
             {"name": "close_app", "description": "Closes a specific application by name (never closes V.E.C.T.O.R.).", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]}},
-            {"name": "open_windows_setting", "description": "Opens a specific Windows Settings page directly (e.g. 'microphone', 'sound', 'bluetooth', 'wifi', 'display', 'battery', 'camera', 'update', 'apps', 'startup', 'notifications', 'personalization', 'taskbar', 'keyboard', 'mouse', 'storage', 'privacy').", "parameters": {"type": "OBJECT", "properties": {"setting_name": {"type": "STRING"}}, "required": ["setting_name"]}},
+            {"name": "open_windows_setting", "description": "Opens a specific Windows Settings page directly.", "parameters": {"type": "OBJECT", "properties": {"setting_name": {"type": "STRING"}}, "required": ["setting_name"]}},
             {"name": "adjust_volume", "description": "Adjusts system speaker volume ('up', 'down', or 'mute').", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING"}}, "required": ["action"]}},
             {"name": "set_brightness", "description": "Sets monitor screen brightness from 0 to 100.", "parameters": {"type": "OBJECT", "properties": {"level": {"type": "INTEGER"}}, "required": ["level"]}},
             {"name": "type_text", "description": "Types text on the keyboard into the active window.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}}, "required": ["text"]}},
-            {"name": "press_key", "description": "Presses a single keyboard key (e.g. 'enter', 'tab', 'space', 'esc', 'up', 'down', 'left', 'right', 'backspace').", "parameters": {"type": "OBJECT", "properties": {"key": {"type": "STRING"}}, "required": ["key"]}},
-            {"name": "press_hotkey", "description": "Presses a keyboard shortcut combination (e.g. 'ctrl+c', 'ctrl+v', 'alt+tab', 'win+d', 'alt+f4').", "parameters": {"type": "OBJECT", "properties": {"keys": {"type": "STRING"}}, "required": ["keys"]}},
+            {"name": "press_key", "description": "Presses a single keyboard key.", "parameters": {"type": "OBJECT", "properties": {"key": {"type": "STRING"}}, "required": ["key"]}},
+            {"name": "press_hotkey", "description": "Presses a keyboard shortcut combination.", "parameters": {"type": "OBJECT", "properties": {"keys": {"type": "STRING"}}, "required": ["keys"]}},
             {"name": "click_mouse", "description": "Clicks the mouse at its current position ('left' or 'right').", "parameters": {"type": "OBJECT", "properties": {"button": {"type": "STRING"}}, "required": ["button"]}},
             {"name": "click_at", "description": "Moves the mouse to exact screen pixel coordinates (x, y) and clicks.", "parameters": {"type": "OBJECT", "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}}, "required": ["x", "y"]}},
-            {"name": "scroll_screen", "description": "Scrolls the active window up (positive number like 500) or down (negative number like -500).", "parameters": {"type": "OBJECT", "properties": {"clicks": {"type": "INTEGER"}}, "required": ["clicks"]}},
+            {"name": "scroll_screen", "description": "Scrolls the active window up or down.", "parameters": {"type": "OBJECT", "properties": {"clicks": {"type": "INTEGER"}}, "required": ["clicks"]}},
             {"name": "read_clipboard", "description": "Reads the current text copied in the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "write_clipboard", "description": "Copies text into the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}}, "required": ["text"]}},
-            {"name": "sleep_vector", "description": "Puts V.E.C.T.O.R. into offline 'Hey Vector' wake-word standby mode without exiting the program.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "shutdown_vector", "description": "Completely shuts down and exits the V.E.C.T.O.R. AI assistant program.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "shutdown_pc", "description": "Shuts down the physical Windows computer/PC. MUST ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "restart_pc", "description": "Restarts the physical Windows computer/PC. MUST ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "sleep_vector", "description": "Puts V.E.C.T.O.R. into offline 'Hey Vector' wake-word standby mode.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "shutdown_vector", "description": "Completely shuts down and exits V.E.C.T.O.R.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "shutdown_pc", "description": "Shuts down the physical Windows PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "restart_pc", "description": "Restarts the physical Windows PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "check_system_health", "description": "Checks CPU, RAM, battery, and disk space.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "optimize_system_performance", "description": "Runs PowerShell to clear temp files, reduce RAM usage, and check WinSPRLevel. MUST ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "hunt_and_terminate_process", "description": "Finds and kills a specific background process. MUST ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {"process_name": {"type": "STRING"}}, "required": ["process_name"]}},
+            {"name": "optimize_system_performance", "description": "Clears temp files and checks performance score. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "hunt_and_terminate_process", "description": "Finds and kills a background process. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {"process_name": {"type": "STRING"}}, "required": ["process_name"]}},
+            {"name": "analyze_screen", "description": "Takes a screenshot of the active monitor and answers a question or locates UI elements.", "parameters": {"type": "OBJECT", "properties": {"question": {"type": "STRING"}}, "required": ["question"]}},
             {
-                "name": "analyze_screen", 
-                "description": "Takes a screenshot of the user's active monitor and answers a specific question about what is on the screen.", 
+                "name": "manage_memory",
+                "description": "MANDATORY tool to permanently save ('add'), modify ('update'), remove ('delete'), or read ('list') facts in SQLite vector_memory.db. Always call this whenever the Boss says 'remember' or updates personal/project facts.",
                 "parameters": {
-                    "type": "OBJECT", 
+                    "type": "OBJECT",
                     "properties": {
-                        "question": {"type": "STRING", "description": "The specific question the user wants answered about the screen."}
-                    }, 
-                    "required": ["question"]
-                }
+                        "action": {"type": "STRING", "description": "One of: 'add', 'update', 'delete', or 'list'."},
+                        "fact_id": {"type": "INTEGER", "description": "Required for 'update' or 'delete'."},
+                        "fact_text": {"type": "STRING", "description": "The fact to store or updated text."},
+                    },
+                    "required": ["action"],
+                },
             },
-            {
-                "name": "manage_memory", 
-                "description": "Add, update, or delete a fact in your SQLite database.", 
-                "parameters": {
-                    "type": "OBJECT", 
-                    "properties": {
-                        "action": {"type": "STRING", "description": "'add', 'update', or 'delete'"},
-                        "fact_id": {"type": "INTEGER", "description": "The ID number of the fact (ignore for 'add')."},
-                        "fact_text": {"type": "STRING", "description": "The text of the new or updated fact."}
-                    }, 
-                    "required": ["action"]
-                }
-            },
-            {
-                "name": "manage_files", 
-                "description": "Read, write, append, move, delete, or list files. ALWAYS ask for verbal confirmation before deleting or overwriting.", 
-                "parameters": {
-                    "type": "OBJECT", 
-                    "properties": {
-                        "action": {"type": "STRING", "description": "'read', 'write', 'append', 'rename', 'delete', or 'list'"},
-                        "filename": {"type": "STRING", "description": "Just the file name."},
-                        "location": {"type": "STRING", "description": "MUST BE ONE OF THESE EXACT WORDS: 'desktop', 'documents', 'downloads', 'project', or 'd_drive'."},
-                        "content": {"type": "STRING", "description": "The text to write or append."},
-                        "new_filename": {"type": "STRING", "description": "The new file name."},
-                        "new_location": {"type": "STRING", "description": "The new location."}
-                    }, 
-                    "required": ["action", "location"]
-                }
-            },
+            {"name": "manage_files", "description": "Read, write, append, move, delete, or list files.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING"}, "filename": {"type": "STRING"}, "location": {"type": "STRING"}, "content": {"type": "STRING"}, "new_filename": {"type": "STRING"}, "new_location": {"type": "STRING"}}, "required": ["action", "location"]}},
         ]
 
         return types.LiveConnectConfig(
@@ -392,7 +616,7 @@ class VectorLiveSystem:
         args = dict(fc.args or {})
         self._last_activity_time = time.time()
         print(f"\n{CLR_CORAL}  [V.E.C.T.O.R. Task Execution] : {name} {args}{CLR_RESET}")
-        
+
         result = "Action completed."
         try:
             if name == "check_weather":
@@ -410,6 +634,85 @@ class VectorLiveSystem:
                     self.web.open_url,
                     args.get("url", ""),
                     args.get("browser_name", ""),
+                )
+            elif name == "automate_browser_task":
+                # Ensure any old desktop Vision-Action loop stops before starting browser automation
+                self.agent.request_stop()
+                result = await asyncio.to_thread(
+                    self.browser.run_browser_task,
+                    args.get("goal", ""),
+                    args.get("url", ""),
+                    int(args.get("max_steps", 12) or 12),
+                    bool(args.get("continue_previous", False)),
+                    args.get("user_guidance", ""),
+                )
+            elif name == "do_computer_task":
+                # Ensure any old browser loop stops before starting desktop Vision-Action automation
+                self.browser.request_stop()
+                result = await asyncio.to_thread(
+                    self.agent.run_task,
+                    args.get("goal", ""),
+                    args.get("app_or_window", ""),
+                    int(args.get("max_steps", 12) or 12),
+                    bool(args.get("continue_previous", False)),
+                    args.get("user_guidance", ""),
+                )
+            elif name == "automate_office_app":
+                result = await asyncio.to_thread(
+                    self.controls.automate_office_app,
+                    args.get("app_type", "presentation"),
+                    args.get("action", "create"),
+                    args.get("title", ""),
+                    args.get("subtitle", ""),
+                    args.get("filename", ""),
+                    args.get("theme", ""),
+                    args.get("sections"),
+                    int(args.get("item_number", 0) or 0),
+                    args.get("image_query", ""),
+                    args.get("template_path", ""),
+                    args.get("table_rows"),
+                )
+            elif name == "fetch_verified_media":
+                result = await asyncio.to_thread(
+                    self.controls.fetch_verified_media,
+                    args.get("query", ""),
+                    bool(args.get("save_to_desktop", True)),
+                )
+            elif name == "inspect_window_ui":
+                result = await asyncio.to_thread(
+                    self.controls.inspect_window_ui,
+                    args.get("window_title", ""),
+                    args.get("max_items", 60),
+                )
+            elif name == "execute_automation_sequence":
+                result = await asyncio.to_thread(
+                    self.controls.execute_automation_sequence,
+                    args.get("steps", []),
+                    args.get("target_window", ""),
+                )
+            elif name == "start_background_job":
+                result = await asyncio.to_thread(
+                    self.controls.start_background_job,
+                    args.get("label", "Background Automation"),
+                    args.get("steps"),
+                    args.get("shell_command", ""),
+                    args.get("target_window", ""),
+                    self._on_background_job_complete,
+                )
+            elif name == "check_background_jobs":
+                result = await asyncio.to_thread(self.controls.get_background_jobs_status)
+            elif name == "open_in_editor":
+                result = await asyncio.to_thread(
+                    self.controls.open_in_editor,
+                    args.get("target_path", ""),
+                    args.get("editor", "default"),
+                )
+            elif name == "paste_code_into_active_window":
+                result = await asyncio.to_thread(
+                    self.controls.paste_code_into_active_window,
+                    args.get("code_text", ""),
+                    args.get("target_window", ""),
+                    bool(args.get("press_enter", False)),
                 )
             elif name == "play_youtube":
                 result = await asyncio.to_thread(self.web.play_youtube_video, args.get("topic"))
@@ -498,20 +801,28 @@ class VectorLiveSystem:
             elif name == "check_system_health":
                 result = await asyncio.to_thread(self.hands.check_system_health)
             elif name == "manage_memory":
-                action = args.get("action")
+                action = (args.get("action") or "").lower().strip()
                 fact_id = args.get("fact_id")
-                fact_text = args.get("fact_text")
+                fact_text = (args.get("fact_text") or "").strip()
                 cursor = self.db_conn.cursor()
-                if action == "add":
+                if action == "add" and fact_text:
                     cursor.execute("INSERT INTO memory (fact) VALUES (?)", (fact_text,))
-                    result = f"Successfully added to permanent memory: {fact_text}"
-                elif action == "update" and fact_id:
+                    self.db_conn.commit()
+                    result = f"Saved to permanent SQLite memory (ID {cursor.lastrowid}): {fact_text}"
+                elif action == "update" and fact_id and fact_text:
                     cursor.execute("UPDATE memory SET fact = ? WHERE id = ?", (fact_text, fact_id))
-                    result = f"Successfully updated memory ID {fact_id}."
+                    self.db_conn.commit()
+                    result = f"Updated permanent memory ID {fact_id}: {fact_text}"
                 elif action == "delete" and fact_id:
                     cursor.execute("DELETE FROM memory WHERE id = ?", (fact_id,))
-                    result = f"Successfully deleted memory ID {fact_id}."
-                self.db_conn.commit()
+                    self.db_conn.commit()
+                    result = f"Deleted permanent memory ID {fact_id}."
+                elif action == "list":
+                    cursor.execute("SELECT id, fact FROM memory ORDER BY id ASC")
+                    rows = cursor.fetchall()
+                    result = "\n".join([f"[ID {r[0]}]: {r[1]}" for r in rows]) if rows else "Memory database is currently empty."
+                else:
+                    result = "Invalid manage_memory parameters. Provide action ('add', 'update', 'delete', or 'list') and required fields."
             elif name == "optimize_system_performance":
                 result = await asyncio.to_thread(self.hands.optimize_system_performance)
             elif name == "hunt_and_terminate_process":
@@ -519,9 +830,11 @@ class VectorLiveSystem:
             elif name == "manage_files":
                 result = await asyncio.to_thread(self.files.manage, args.get("action"), args.get("filename", ""), args.get("location", "project"), args.get("content"), args.get("new_filename"), args.get("new_location"))
             elif name == "sleep_vector":
+                self._stop_active_automation()
                 result = "Entering wake-word standby mode, Boss. Say Hey Vector whenever you need me."
                 threading.Thread(target=self._trigger_delayed_standby, daemon=True).start()
             elif name == "shutdown_vector":
+                self._stop_active_automation()
                 result = "Shutting down VECTOR core systems now. Goodbye, Boss."
                 threading.Thread(target=self._pull_the_plug_sequence, daemon=True).start()
             elif name == "restart_pc":
@@ -536,12 +849,13 @@ class VectorLiveSystem:
         display_result = str(result)
         if len(display_result) > 200:
             display_result = display_result[:180] + f"... [Truncated: {len(display_result) - 180} characters logged to core model matrix]"
-            
+
         print(f"{CLR_MUTED}  [Task Result]: {display_result}{CLR_RESET}\n")
         self._last_activity_time = time.time()
         return types.FunctionResponse(id=fc.id, name=name, response={"result": result})
 
     def _trigger_delayed_standby(self):
+        self._stop_active_automation()
         time.sleep(1.5)
         while self._is_speaking:
             time.sleep(0.2)
@@ -549,7 +863,6 @@ class VectorLiveSystem:
         self._in_standby = True
 
     async def _handle_tool_calls(self, function_calls):
-        """Runs tool calls sequentially in the background so session.receive() never freezes."""
         self._running_tool = True
         try:
             fn_responses = []
@@ -565,10 +878,12 @@ class VectorLiveSystem:
             self._last_activity_time = time.time()
 
     def _pull_the_plug_sequence(self):
-        time.sleep(2) 
+        self._stop_active_automation()
+        time.sleep(2)
         while self._is_speaking:
-            time.sleep(0.2) 
+            time.sleep(0.2)
         time.sleep(0.5)
+        self.cleanup_resources()
         os._exit(0)
 
     async def _send_realtime(self):
@@ -580,6 +895,7 @@ class VectorLiveSystem:
 
     async def _listen_audio(self):
         loop = asyncio.get_event_loop()
+
         def callback(indata, frames, time_info, status):
             if self.input_mode == "voice" and self.mic_active:
                 raw_bytes = indata.tobytes()
@@ -619,14 +935,14 @@ class VectorLiveSystem:
                         if self._heard_voice:
                             self._heard_voice = False
                             print(f"\r{CLR_CREAM}Boss (Voice) › {CLR_MUTED}🎙 Listening...{CLR_RESET}      ", end="", flush=True)
-                
+
                 def safe_put():
                     try:
                         self.out_queue.put_nowait(payload_bytes)
                     except asyncio.QueueFull:
                         pass
                 loop.call_soon_threadsafe(safe_put)
-                
+
         with sd.InputStream(samplerate=SEND_SAMPLE_RATE, channels=CHANNELS, dtype="int16", blocksize=CHUNK_SIZE, latency="low", callback=callback):
             while True:
                 await asyncio.sleep(0.05)
@@ -672,7 +988,7 @@ class VectorLiveSystem:
                                     if not self.current_response_text:
                                         print(f"\r{CLR_CORAL}vector › {CLR_MUTED}█ Compiling response...{CLR_RESET}", end="", flush=True)
                                     self.current_response_text += part.text
-                        
+
                         if content.output_transcription and content.output_transcription.text:
                             if self.current_input_text.strip():
                                 print(f"\r\033[K{CLR_CREAM}Boss › {CLR_MUTED}{self.current_input_text.strip()}{CLR_RESET}")
@@ -680,12 +996,12 @@ class VectorLiveSystem:
                             if not self.current_response_text:
                                 print(f"\r{CLR_CORAL}vector › {CLR_MUTED}█ Compiling response...{CLR_RESET}", end="", flush=True)
                             self.current_response_text += content.output_transcription.text
-                    
+
                     if response.data:
                         self._interrupted = False
                         self._last_activity_time = time.time()
                         self.audio_in_queue.put_nowait(response.data)
-                        
+
                     if content and content.turn_complete:
                         if self.current_input_text.strip():
                             print(f"\r\033[K{CLR_CREAM}Boss › {CLR_MUTED}{self.current_input_text.strip()}{CLR_RESET}")
@@ -693,13 +1009,13 @@ class VectorLiveSystem:
                         print(f"\r\033[K", end="")
                         self._print_compiled_response(self.current_response_text)
                         print(CLR_RESET)
-                        
+
                         self.current_response_text = ""
                         self.user_prompt_printed = False
                         self._heard_voice = False
                         self.processing_text = False
                         self._last_activity_time = time.time()
-                        
+
                     if response.tool_call:
                         if self.current_input_text.strip():
                             print(f"\r\033[K{CLR_CREAM}Boss › {CLR_MUTED}{self.current_input_text.strip()}{CLR_RESET}")
@@ -709,34 +1025,33 @@ class VectorLiveSystem:
             print(f"\n  {CLR_CORAL}▀ Presentation Layer Interrupted:{CLR_RESET} {e}")
 
     def _print_compiled_response(self, text):
-        """Converts raw model responses into short, beautifully readable bullet points."""
         clean_text = text.strip()
         if not clean_text:
             return
 
         print(f"{CLR_CORAL}vector › {CLR_RESET}")
         clean_text = clean_text.replace("**", "").replace("###", "").replace("##", "")
-        
+
         raw_lines = clean_text.split("\n")
         for raw_line in raw_lines:
             line_content = raw_line.strip()
             if not line_content:
                 continue
-                
+
             for prefix in ["- ", "* ", "• ", "▪ ", "1. ", "2. ", "3. ", "4. ", "5. "]:
                 if line_content.startswith(prefix):
                     line_content = line_content[len(prefix):].strip()
                     break
-            
+
             if any(line_content.startswith(h) for h in ["Analyzing", "Synthesizing", "Crafting", "Delivering"]):
                 continue
-                
+
             sentences = [s.strip() for s in line_content.split(". ") if s.strip()]
             for sentence in sentences:
                 trimmed = sentence.rstrip(".")
                 if not trimmed:
                     continue
-                    
+
                 words = trimmed.split(" ")
                 highlighted_words = []
                 for word in words:
@@ -757,16 +1072,16 @@ class VectorLiveSystem:
             if self.processing_text:
                 await asyncio.sleep(0.05)
                 continue
-                
+
             if self.input_mode == "text":
                 user_input = await asyncio.to_thread(input, f"{CLR_CREAM}Boss (Text) ❯ {CLR_RESET}")
             else:
                 user_input = await asyncio.to_thread(input, "")
-            
+
             cmd = user_input.strip()
             if not cmd:
                 continue
-            
+
             self._last_activity_time = time.time()
 
             if cmd.lower() == "/text":
@@ -780,6 +1095,7 @@ class VectorLiveSystem:
                 self.user_prompt_printed = False
                 continue
             elif cmd.lower() == "/sleep":
+                self._stop_active_automation()
                 print(f"\n  {CLR_MUTED}💤 Entering wake-word standby...{CLR_RESET}\n")
                 self._in_standby = True
                 raise StandbyInterrupt()
@@ -789,7 +1105,7 @@ class VectorLiveSystem:
                 print(f"  {CLR_CORAL}⚙ Hardware Update: Mic is now {status_label}{CLR_RESET}\n")
                 self.user_prompt_printed = False
                 continue
-            
+
             if self.input_mode == "text" and self.session:
                 self.processing_text = True
                 print(f"  {CLR_MUTED}⌛ Processing typed input...{CLR_RESET}", end="\r", flush=True)
@@ -800,13 +1116,17 @@ class VectorLiveSystem:
                     self.processing_text = False
 
     async def _inactivity_monitor(self):
-        """Exits the TaskGroup and returns V.E.C.T.O.R. to offline standby when triggered or idle."""
+        """Keeps V.E.C.T.O.R. awake while background jobs are running, otherwise enters standby after 60s quiet."""
         while True:
             await asyncio.sleep(0.5)
             if self._in_standby:
                 raise StandbyInterrupt()
+            if self.controls.has_active_background_jobs():
+                self._last_activity_time = time.time()
+                continue
             if self.input_mode == "voice" and not self._is_speaking and not self._running_tool:
                 if (time.time() - self._last_activity_time) >= STANDBY_IDLE_SECONDS:
+                    self._stop_active_automation()
                     print(f"\r\033[K\n  {CLR_MUTED}💤 No voice activity for {STANDBY_IDLE_SECONDS}s. Returning to standby...{CLR_RESET}\n")
                     self._in_standby = True
                     raise StandbyInterrupt()
@@ -820,13 +1140,13 @@ class VectorLiveSystem:
                 if self._interrupted:
                     self.audio_in_queue.task_done()
                     continue
-                self._is_speaking = True 
+                self._is_speaking = True
                 await asyncio.to_thread(stream.write, chunk)
-                
+
                 if self.audio_in_queue.empty():
-                    await asyncio.sleep(0.2) 
+                    await asyncio.sleep(0.2)
                     if self.audio_in_queue.empty():
-                        self._is_speaking = False 
+                        self._is_speaking = False
                 self.audio_in_queue.task_done()
         finally:
             self._is_speaking = False
@@ -834,6 +1154,7 @@ class VectorLiveSystem:
             stream.close()
 
     async def run(self):
+        self.loop = asyncio.get_running_loop()
         client = genai.Client(api_key=self.api_key, http_options={"api_version": "v1beta"})
         while True:
             try:
@@ -854,7 +1175,7 @@ class VectorLiveSystem:
                     self.out_queue = asyncio.Queue(maxsize=50)
                     self.user_prompt_printed = False
                     self._last_activity_time = time.time()
-                    
+
                     print(f"  {CLR_GREEN}█ V.E.C.T.O.R. ONLINE{CLR_RESET} │ {CLR_CREAM}Listening for commands (auto-sleeps after {STANDBY_IDLE_SECONDS}s quiet).{CLR_RESET}\n")
 
                     tg.create_task(self._send_realtime())
@@ -899,10 +1220,11 @@ class VectorLiveSystem:
                     print(f"\n  {CLR_CORAL}▀ Stream Interrupted.{CLR_RESET} Reconnecting in 2 seconds... ({e})")
                     await asyncio.sleep(2)
 
+
 if __name__ == "__main__":
     vector_os = VectorLiveSystem()
     try:
         asyncio.run(vector_os.run())
     except KeyboardInterrupt:
-        vector_os._stop_wake_listener()
+        vector_os.cleanup_resources()
         print(f"\n{CLR_CORAL}[System Shutdown]: Powering down V.E.C.T.O.R.{CLR_RESET}")

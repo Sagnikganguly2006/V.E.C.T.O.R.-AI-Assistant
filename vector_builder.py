@@ -7,7 +7,11 @@ import subprocess
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from groq import Groq
+
+try:
+    from groq import Groq
+except ImportError:
+    Groq = None
 
 load_dotenv()
 
@@ -16,22 +20,15 @@ class VectorBuilder:
     def __init__(self, core_brain=None, senses_module=None):
         self.senses = senses_module
         self.desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
+        os.makedirs(self.desktop_path, exist_ok=True)
         self.last_generated_file = None
         self._build_lock = threading.Lock()
 
         self.gemini_key = os.getenv("GEMINI_API_KEY")
         self.groq_key = os.getenv("GROQ_API_KEY")
 
-        # 30s timeout for medium-thinking code; 45s timeout for high-thinking blueprints
+        # 45s timeout for medium-thinking code; 60s timeout for high-thinking blueprints
         self.code_gemini_client = (
-            genai.Client(
-                api_key=self.gemini_key,
-                http_options=types.HttpOptions(timeout=30000),
-            )
-            if self.gemini_key
-            else None
-        )
-        self.blueprint_gemini_client = (
             genai.Client(
                 api_key=self.gemini_key,
                 http_options=types.HttpOptions(timeout=45000),
@@ -39,12 +36,37 @@ class VectorBuilder:
             if self.gemini_key
             else None
         )
-        self.groq_client = Groq(api_key=self.groq_key, timeout=35.0) if self.groq_key else None
+        self.blueprint_gemini_client = (
+            genai.Client(
+                api_key=self.gemini_key,
+                http_options=types.HttpOptions(timeout=60000),
+            )
+            if self.gemini_key
+            else None
+        )
+        self.groq_client = (
+            Groq(api_key=self.groq_key, timeout=35.0)
+            if (Groq is not None and self.groq_key)
+            else None
+        )
 
-        # Upgrade chains
-        self.code_gemini_models = ["gemini-3.8-flash"]
-        self.blueprint_gemini_models = ["gemini-4-hydrogen", "gemini-3.8-flash"]
-        self.groq_models = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+        # Load Gemini builder chain from .env
+        raw_builder_models = os.getenv(
+            "VECTOR_BUILDER_MODELS",
+            "gemini-4-hydrogen,gemini-3.8-flash,gemma-4-31b-it",
+        )
+        parsed_models = [m.strip() for m in raw_builder_models.split(",") if m.strip()]
+        if not parsed_models:
+            parsed_models = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemma-4-31b-it"]
+
+        self.code_gemini_models = list(parsed_models)
+        self.blueprint_gemini_models = list(parsed_models)
+
+        # Groq backup models with safe per-model token caps (qwen stays under its 1,000 OTPM free cap)
+        self.groq_models = [
+            ("qwen/qwen3.8-27b", 900),
+            ("openai/gpt-oss-120b", 4096),
+        ]
 
     def _strip_think_tags(self, raw_text):
         """Removes any stray <think>...</think> blocks if a model includes them."""
@@ -164,7 +186,7 @@ class VectorBuilder:
         use_deep_client=False,
         validate_python=False,
     ):
-        """Runs the Gemini -> Groq upgrade chain, skipping truncated or invalid Python outputs."""
+        """Runs the Gemini/Gemma -> Groq upgrade chain, skipping truncated or invalid Python outputs."""
         last_error = "No coding API keys configured."
         client = self.blueprint_gemini_client if use_deep_client else self.code_gemini_client
         groq_effort = thinking_level.lower()
@@ -173,22 +195,30 @@ class VectorBuilder:
         if client:
             for model_name in gemini_models:
                 try:
-                    try:
-                        config = types.GenerateContentConfig(
-                            max_output_tokens=gemini_max_tokens,
-                            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
-                        )
+                    is_gemma = "gemma" in model_name.lower()
+                    if is_gemma:
                         response = client.models.generate_content(
                             model=model_name,
                             contents=prompt,
-                            config=config,
+                            config=types.GenerateContentConfig(max_output_tokens=min(gemini_max_tokens, 8192)),
                         )
-                    except (TypeError, ValueError):
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=prompt,
-                            config=types.GenerateContentConfig(max_output_tokens=gemini_max_tokens),
-                        )
+                    else:
+                        try:
+                            config = types.GenerateContentConfig(
+                                max_output_tokens=gemini_max_tokens,
+                                thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+                            )
+                            response = client.models.generate_content(
+                                model=model_name,
+                                contents=prompt,
+                                config=config,
+                            )
+                        except (TypeError, ValueError):
+                            response = client.models.generate_content(
+                                model=model_name,
+                                contents=prompt,
+                                config=types.GenerateContentConfig(max_output_tokens=gemini_max_tokens),
+                            )
 
                     finish_reason = ""
                     if getattr(response, "candidates", None):
@@ -208,7 +238,8 @@ class VectorBuilder:
                                 last_error = f"{model_name} returned invalid Python ({syntax_err})."
                                 print(f"\n[Builder Syntax Warning - {model_name}]: {syntax_err}. Switching backup...")
                                 continue
-                        return text, f"{model_name} ({thinking_level})"
+                        label = model_name if is_gemma else f"{model_name} ({thinking_level})"
+                        return text, label
                 except Exception as e:
                     last_error = str(e)
                     print(f"\n[Builder Warning - {model_name}]: {e}")
@@ -216,10 +247,10 @@ class VectorBuilder:
                         self.senses.speak(f"{model_name} busy. Switching to next backup engine...")
 
         if self.groq_client:
-            for model_name in self.groq_models:
+            for model_name, groq_max_tokens in self.groq_models:
                 try:
                     content, finish_reason = self._call_groq_model(
-                        model_name, prompt, groq_effort, max_tokens=4096
+                        model_name, prompt, groq_effort, max_tokens=groq_max_tokens
                     )
 
                     if str(finish_reason).lower() == "length":
@@ -239,7 +270,7 @@ class VectorBuilder:
                 except Exception as e:
                     last_error = str(e)
                     print(f"\n[Builder Groq Warning - {model_name}]: {e}")
-                    if self.senses and model_name != self.groq_models[-1]:
+                    if self.senses and model_name != self.groq_models[-1][0]:
                         self.senses.speak(f"{model_name} busy. Switching to final Groq backup...")
 
         return None, last_error
@@ -251,8 +282,9 @@ class VectorBuilder:
             smart_filename = self._derive_smart_filename(instruction, ext, filename)
             is_python = ext.lower() == ".py"
 
+            primary_engine = self.code_gemini_models[0] if self.code_gemini_models else "coding engine"
             if self.senses:
-                self.senses.speak(f"Routing to Gemini 3.8 Flash. Building {smart_filename}...")
+                self.senses.speak(f"Routing to {primary_engine}. Building {smart_filename}...")
 
             prompt = (
                 f"You are V.E.C.T.O.R., an elite AI software engineer.\n"
@@ -492,7 +524,7 @@ class VectorBuilder:
             return f"Failed to run {file_label}: {e}"
 
     def plan_project(self, project_topic):
-        """Drafts a verified blueprint: gemini-4-hydrogen -> gemini-3.8-flash -> qwen3.8-27b -> gpt-oss-120b (high)."""
+        """Drafts a verified blueprint via .env Gemini/Gemma chain -> Groq backups (high)."""
         clean_topic = re.sub(r'[<>:"/\\|?*]+', "_", project_topic).strip().replace(" ", "_")
         if not clean_topic:
             clean_topic = "Engineering_Project"

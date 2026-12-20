@@ -1,0 +1,13 @@
+google-genai
+python-dotenv
+sounddevice
+pyautogui
+pyperclip
+psutil
+screen-brightness-control
+AppOpener
+Pillow
+playwright
+groq
+requests
+tavily-python
