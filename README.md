@@ -1,234 +1,187 @@
-# V.E.C.T.O.R. 🌐
-### Virtual Everyday Companion for Tasks, Organization, and Research
-*“The futuristic AI Companion designed to bring Tony Stark’s JARVIS and FRIDAY architecture to your local Windows OS.”*
+<div align="center">
 
-V.E.C.T.O.R. is an advanced, fully interactive desktop AI operating companion custom-built for Windows environments. Heavily inspired by the iconic **JARVIS** and **FRIDAY** systems from the Marvel Cinematic Universe, it bridges the gap between natural human conversation and deep system automation. By establishing direct hardware bindings with your microphone, speakers, mouse, keyboard, display monitor, local files, and system command shells, V.E.C.T.O.R. acts as an intelligent command terminal. It can execute deep system diagnostics, program full script files, safely manage local directories, and analyze your active display monitor in real-time to assist you with complex development workflows.
+# V.E.C.T.O.R.
+**Virtual Everyday Companion for Tasks, Organization, and Research**
+
+*Talk to your Windows PC like a teammate—and let it actually do the work.*  
+*Inspired by **JARVIS** and **FRIDAY**, built in Python for everyday Windows automation.*
+
+[![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](#quick-start)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)](#quick-start)
+[![Voice](https://img.shields.io/badge/Voice-Gemini%20Live-4285F4?style=flat-square&logo=google&logoColor=white)](#what-it-can-do)
+[![Memory](https://img.shields.io/badge/Memory-Local%20SQLite-2EBD70?style=flat-square)](#how-it-works-under-the-hood)
+
+[How It Flows](#how-it-flows) · [What It Can Do](#what-it-can-do) · [How It Works](#how-it-works-under-the-hood) · [Quick Start](#quick-start) · [Controls & Safety](#controls--safety)
+
+</div>
 
 ---
 
-## 🌌 About V.E.C.T.O.R.
+Most AI tools sit inside a browser tab and only tell you what buttons to click. **V.E.C.T.O.R.** runs inside a clean dark Windows terminal with a terracotta block banner, waits locally for `"Hey Vector"`, and connects straight to your mic, speakers, screen, files, apps, browser, and local tools.
 
-> **V.E.C.T.O.R.** is not just another basic chatbot or standard desktop application. It is a next-generation terminal assistant designed to act as an intelligent bridge between advanced artificial intelligence and your local computer hardware.
+## How It Flows
 
-Instead of keeping AI trapped inside a standard web browser tab, this framework weaves intelligence directly into the Windows operating system—allowing it to execute deep machine maintenance, write source files, track online data streams, and visually evaluate a monitor layout, all through continuous, zero-delay spoken conversations.
+```mermaid
+flowchart LR
+    U([You: Voice or /text]) --> W[Offline Wake Ear<br/>Windows System.Speech]
+    W -->|"Hey Vector" / Enter| M[vector_master.py<br/>Gemini Live + SQLite Memory]
+    M -->|60s quiet or /sleep| W
 
----
-
-### 🧬 The Core Design Philosophy (The JARVIS Blueprint)
-
-The construction of V.E.C.T.O.R. revolves around three fundamental engineering principles:
-
+    M --> A[Windows & Office<br/>Settings · Windows · Apps · PPT/Word/Excel]
+    M --> B[Screen & Browser<br/>RAM Vision · Desktop Agent · Playwright]
+    M --> C[Code & Live Info<br/>Write/Run Code · Files · Tavily · Weather]
+    M --> D[Optional Engineering<br/>LTspice Physics · KiCad 10 PCBs]
 ```
- ┌──────────────────────────┐      ┌──────────────────────────┐      ┌──────────────────────────┐
- │   Voice-First Synergy    │ ───> │ Autonomous Capability    │ ───> │  Guardrail-First Safety  │
- │  Natural spoken loops.   │      │ Native tool integration. │      │   Verbal approval gates. │
- └──────────────────────────┘      └──────────────────────────┘      └──────────────────────────┘
-```
-
-#### 1. Voice-First Fluidity
-Traditional software interfaces rely heavily on manual mouse clicks or rigid keyboard commands. V.E.C.T.O.R. treats continuous speech as a primary input. It doesn't force a user to wait for slow text responses to type out line-by-line; it streams live sound back and forth seamlessly, making interacting with a computer feel like collaborating with a human teammate.
-
-#### 2. Native Capability Over Passive Conversation
-Most digital assistants can only give written instructions on *how* to solve a problem. V.E.C.T.O.R. is engineered to execute the solution itself. Whether it is scanning hardware health metrics, writing functional programming scripts straight to the desktop, or cleaning hidden temporary caches, the system translates conversational goals into real local machine actions.
-
-#### 3. Ironclad Sandboxed Security
-Giving an AI system access to system commands requires strict boundaries. V.E.C.T.O.R. balances raw capability with defensive design patterns. By isolating file actions inside strict boundaries and enforcing mandatory verbal validation gates for high-risk tools, the user always maintains absolute physical control over their machine.
 
 ---
 
-### 🎨 Visual Identity & Aura
+## What It Can Do
 
-V.E.C.T.O.R. embraces a minimalist, dark-mode terminal environment featuring a custom terracotta-themed block interface. It intentionally avoids cluttered window layouts and flashy decorations, opting instead for a clean, high-impact workspace designed for focused technical productivity. Every boot sequence, diagnostic sheet, and script alert is formatted to display clear information with zero unnecessary noise.
-
----
-
-## 📊 Key Features & Capabilities Matrix
-
-| Feature Layer | Core Technology | Primary Function | Safety Status |
+| Area | File | What You Get | Safety |
 | :--- | :--- | :--- | :--- |
-| **🎙️ Audio Engine** | Gemini Live Audio WebSockets | Real-time continuous two-way voice streaming | 🟢 Always Safe |
-| **💻 Code Builder** | Groq / Llama-3.3-70b API | Autonomous multi-language script writing | 🟢 Code Sandboxed |
-| **🛠️ System Admin** | Windows PowerShell / `psutil` | System health diagnostics & process management | 🔴 Requires Confirmation |
-| **📁 File Guard** | Path Validation / `pathlib` | local directory read/write/recycle operations | 🟡 Safe Zones Only |
-| **👁️ Computer Vision**| Multi-Modal Screen Grabs | Instant monitor capture and visual context analysis | 🟢 Temporary Memory |
-| **🌐 Web Grounding**| RSS / DuckDuckGo / YouTube | Scraping live news, weather, and video data | 🟢 Auto Fallback |
+| **Voice & Memory** | `vector_master.py` | Two-way live voice (`models/gemini-4-live`, `Charon` voice), offline wake-word (`"Hey Vector"`, `"Hello Vector"`, `"Wake up Vector"`, `"Okay Vector"`, `"Vector"`, or Enter), auto-sleep after 60s quiet, and local **SQLite memory** (`add`, `update`, `delete`, `list`) | 🟢 Local DB |
+| **PC Health & Control** | `vector_controls.py` | **System:** CPU, RAM, disk, battery check; temp cleanup + Windows score (`WinSPRLevel`); kill stuck tasks (`mc-fw-host`); PC shutdown/restart (5s delay).<br>**Desktop:** toggle Wi-Fi, Bluetooth, Power Mode, Dark/Light mode, Battery Saver, Night Light; snap/minimize/close windows (protects V.E.C.T.O.R.); fuzzy app open/close; volume, brightness, typing, clicking, scrolling, clipboard, UI button clicking, multi-step sequences, open files in VS Code/Notepad/default app, paste code, and **background jobs** | 🔴 Asks before risky tasks |
+| **Office & Media** | `vector_controls.py` | Builds and edits **PowerPoint** (`.pptx` in `dark`/`light`/`purple` themes, `.potx` templates, per-slide photos), **Word** (`.docx`), and **Excel** (`.xlsx`) live on screen and auto-saves to Desktop; downloads standalone verified images | 🟢 Auto-saved |
+| **Code & Planning** | `vector_builder.py` | Writes clean **Python (`.py`), C++ (`.cpp`), and C (`.c`)** files straight to Desktop (Groq/Llama/Gemini), strips markdown clutter, drafts project plans, and runs code in a new Command Prompt with **auto crash-fixing** (`run_code`) | 🟢 Desktop only |
+| **Safe Files** | `vector_files.py` | Read, write, append, move/rename, search, and list files only inside approved folders (`desktop`, `documents`, `downloads`, `project`, `d_drive`). Deletes go to the **Recycle Bin** | 🟡 Safe folders only |
+| **Screen Vision** | `vector_vision.py` | Grabs your screen straight into RAM (`io.BytesIO`) to answer questions or find UI buttons—zero junk screenshots saved on disk | 🟢 RAM only |
+| **Web & Live Info** | `vector_media.py`<br>`vector_fetchers.py` | Live **Tavily** web search, direct URL/browser launch, **YouTube** playback, **OpenWeather** forecasts, Google News RSS headlines, stock/crypto prices, and date/time | 🟢 Auto backup |
+| **Desktop & Web Agents** | `vector_agent.py`<br>`vector_browser.py` | **Desktop agent** looks at your screen, clicks/types, and checks its own work in any open app. **Playwright browser agent** works inside sites and web simulators (Falstad CircuitJS, Wokwi, Google Slides, Notion, GitHub). Both pause to ask you when unsure and resume cleanly | 🟡 Stop anytime |
+| **Engineering Add-Ons** *(optional)* | `vector_spice.py`<br>`vector_pcb.py` | **LTspice (`PyLTSpice`):** runs `.tran`, `.ac` Bode, `.step temp`, and `.noise` locally and opens clean `matplotlib` plots.<br>**KiCad 10:** turns a spoken board idea into a schematic, 2-layer auto-routed PCB, filled `GND` copper pours, ERC/DRC checks, Gerber/drill ZIP, BOM CSV, and Top/Bottom 3D preview | 🟢 Inspect before ordering |
 
 ---
 
-## 🌟 Detailed Feature-by-Feature Deep Dive
+## How It Works Under the Hood
 
-The architecture is built on a fully modular framework where each file represents a distinct functional "sense" or "skill layer."
+No buzzwords—just why each part is built the way it is:
 
-### 1. `vector_master.py` — The Central Nervous System
-* **Gemini Live Audio Connection:** Establishes a real-time, low-latency vocal connection with Google’s advanced AI audio preview networks using active bidirectional web-socket links.
-* **Asynchronous Routing Architecture:** Manages internal scheduling pools using simple background timers to simultaneously process incoming microphone input streams, play generated speech responses, watch for typed shell shortcuts, and execute background file scripts.
-* **The Automated Morning Briefing:** Upon initialization, it automatically accesses local weather reports, scans global headlines, updates currency/crypto prices, and commands the AI to compile a punchy summary profile. It starts the day explicitly with *"Hello, Sagnik Sir."* to jumpstart your workflow.
-* **Claude-Inspired Graphic UI:** Clears the Windows console screen on boot to display a high-fidelity terracotta-colored block banner framework mimicking minimalist developer command-line interfaces.
-
-### 2. `vector_audio.py` — Vocal Sensor Controls
-* **Background Standby Engine:** Keeps the software running efficiently in low-power standby mode while monitoring global computer hotkeys via background tracking tools.
-* **Hardware Trigger Synced-Loops:** Activates the microphone array immediately upon pressing `ctrl+space`, shifting into high-sensitivity listening registers. Shifting out of listening mode places the core smoothly back into standby, notifying you with a clean console log tracker.
-* **Vocal Pacing Constraints:** Uses hardcoded guidelines to ensure all spoken audio uses an authoritative, premium tone that is delivered slowly, deliberately, and with distinct pauses between sentences.
-
-### 3. `vector_controls.py` — Native Hardware and Peripheral Drivers
-Divided into two core administrative components to provide deep computer control:
-* **VectorHands (System Maintenance Engineering):**
-  * *Full Health Diagnostics:* Analyzes core performance indicators, generating metrics for active CPU usage percentage, occupied RAM limits, free disk partition storage space in gigabytes, and active laptop battery statuses (detecting if it is plugged into a wall charging system or running on temporary fuel).
-  * *Power Automation Pipelines:* Integrates with native Windows kernel binaries to initiate complete computer shutdowns or clean operating system restarts after executing a protective 5-second console countdown delay.
-  * *Background Process Hunting:* Scans running task paths to identify, locate, and terminate memory-clogging background windows or processes (such as tracking files like `mc-fw-host`) and shuts them down using forced kill commands.
-  * *PowerShell Optimization Engine:* Programmatically executes localized shell paths to clear temporary storage caches and user cache items while checking your formal Windows Performance Index scores (`WinSPRLevel`) via the Windows Management frameworks.
-* **VectorControls (Peripherals and J.A.R.V.I.S. Mimicry Tools):**
-  * *Application Workspace Manager:* Spins up native computer programs (web browsers, text tools, media apps) or cleanly closes active windows through close-match application openers.
-  * *Hardware Level Injections:* Directs monitor lighting levels and injects multimedia keyboard audio adjustments to turn volume ranges up, down, or mute sound outputs entirely.
-  * *Advanced Input Simulators:* Mimics manual user actions such as text-string typewriting with precise delay intervals, programmatic mouse clicks, and multiple concurrent key combinations (hotkeys).
-  * *Clipboard Synchronizers:* Accesses the active copy-paste clipboard to read text strings or inject text segments directly into the system clipboard.
-
-### 4. `vector_builder.py` — The Autonomous Software Engineer
-* **Multi-Language Script Generator:** Interfaces with external high-speed computing endpoints to automatically write code files in **Python (.py)**, **C++ (.cpp)**, and **C (.c)** from simple spoken plain-English objectives.
-* **Raw Code Stripping Algorithms:** Utilizes clean text filters to clean up incoming language strings, scrubbing markdown code block fences and conversational AI commentary to compile perfectly clean source code.
-* **Desktop Automation Compiling:** Programmatically resolves directory links to generate code files and save them straight to your desktop.
-* **Technical Project Workflows:** Acts as a specialized project administrator to draft step-by-step engineering plans, development phases, and structural project workflows inside a structured blueprint file layout.
-
-### 5. `vector_files.py` — Sandboxed File Guardian
-* **Path-Isolated Storage Arrays:** Implements an alias map tracking simple folder names (`desktop`, `documents`, `downloads`, `project`, `d_drive`) and resolves them into strict, fully qualified absolute file pathways.
-* **Local Workspace Operators:** Executes localized file input/output management tasks, allowing the assistant to read internal text data, overwrite records, append real-time telemetry updates, and search active folder items.
-* **Recycle Bin Protection:** Prevents catastrophic mistakes by bypassing harsh permanent file-erasing loops, moving targeted items safely to the active Windows Recycle Bin instead.
-
-### 6. `vector_vision.py` — Optical Display Mapping
-* **In-Memory Display Grabber:** Captures real-time snapshots of your active primary monitor monitor. The resulting picture data is converted and packed as compressed raw binary bytes inside memory streams. This workflow keeps your physical hard drive completely clean of heavy image file clutter.
-* **Multi-Modal Image Evaluation:** Forwards the raw byte packet directly into multi-modal networks, allowing the system to visually inspect user interfaces, review active development environments, evaluate layout designs, and answer contextual screen questions.
-
-### 7. `vector_media.py` — Web Grounding & Online Navigators
-* **Grounded Web Search Engines:** Implements online grounding tools to connect text search requests with live search engines, scraping current events and internet articles to answer user prompts with factual up-to-date data.
-* **Dual-Tier Resilient Fallbacks:** Features an automated internet safety-net structure. If primary AI web grounding queries experience an account limit or network block, it switches to backup text search engines to gather top website summaries.
-* **Instant YouTube Automation:** Translates media commands to instantly open targeted web browser threads, query online media databases, and automatically launch video playbacks on your screen.
-* **Audio-to-Text Video Summarizer:** Utilizes background transcription networks to download video subtitles, transforming hours of continuous footage into concise summary paragraphs.
-
-### 8. `vector_fetchers.py` — Global Environmental Sensors
-* **Atmospheric Satellite Mapping:** Interfaces with live weather satellite platforms to pull current ambient temperatures, real-feel metrics, weather alerts, and local cloud conditions, using a text fallback tracker if networks are offline.
-* **RSS Headline Networks:** Scrapes running news syndication feeds to extract the top three breaking stories happening around the globe.
-* **Financial Data Grabbers:** Evaluates current ticker entries via market analytics packages to deliver live valuation pricing for target stocks or cryptocurrency coins.
-
-### 9. `vector_communication.py` — Headless Network Automation
-* **Invisible Social Integrations:** Establishes silent web-driver modules in the background to log into channels like WhatsApp Web, scanning for unread updates and flashing sender text notifications to the terminal.
-* **Background Email Draft Assemblers:** Formulates complete secure connections with mail servers to audit email states, filter out junk mail keywords, and compile template email responses straight into your drafts folder without launching a standard window interface.
+| Part | Plain-English Reason |
+| :--- | :--- |
+| **Never Freezes (`asyncio`)** | Mic listening, speaker playback, typed commands, timers, and tools all run together instead of waiting in line—like cooking pasta while chopping veggies. |
+| **Live Voice + Noise Gate** | Streams audio live (`16 kHz` in, `24 kHz` out) like a phone call instead of slow wait-and-reply requests. A volume filter (`680` when quiet, `4200` while talking) ignores fan/room hum and lets you interrupt mid-sentence. |
+| **Offline Wake Word** | Windows `System.Speech` listens locally on your CPU (`0.60` confidence for `"vector"`, `0.40` for phrases) and sleeps after `60 s` of silence, so nothing streams to the cloud while idle. |
+| **Safe Folders & Clean Exits** | `pathlib` checks the exact path before touching any file and blocks everything outside your safe folders. Starting a desktop loop automatically stops any browser loop so two agents never fight over your mouse, and exit hooks shut down listeners, browsers, and SQLite cleanly. |
+| **Smart Backups & Fuzzy Names** | If one search or AI model hits a limit, a backup takes over. Fuzzy matching opens the right app even if you say a nickname or slur a word. |
+| **Real Math for Circuits & PCBs** | AI is great at planning parts and nets, not exact coordinates or physics. So **LTspice** solves the actual circuit equations, and Python builds KiCad files on a `2.54 mm` grid with unprefixed schematic sub-symbols, a full `1.6 mm` FR4 stackup (for 3D rendering), and an **8-cell safety ring** around large square pads (`2.2 mm` pad + `0.35 mm` diagonal track leaves only `0.0654 mm` gap, which breaks KiCad's `0.20 mm` rule). Ground pours on `F.Cu` + `B.Cu` use `0.30 mm` clearance + thermal-relief spokes and are filled using KiCad's own `python.exe` (`pcbnew.ZONE_FILLER`). |
 
 ---
 
-## 🧠 Core Engineering Concepts Explained Simply
+## Controls & Safety
 
-To understand how V.E.C.T.O.R. functions under the hood, here are the foundational computer science and engineering concepts used throughout the project, explained without complex jargon:
+```text
+  [Say a risky command] ──> V.E.C.T.O.R. stops & asks out loud ──> Say "Yes" to run (anything else cancels)
+  [Running visual loop] ──> Say "Stop Vector" or press Esc     ──> Halts immediately
+```
 
-### 1. Asynchronous Multi-Tasking Loop (`asyncio`)
-* **The Concept:** Traditional computer programs are "synchronous," meaning they can only do one thing at a time. If a program is downloading a large file, the whole user interface freezes until the download finishes. V.E.C.T.O.R. uses *Asynchronous Programming*.
-* **How it works here:** Think of the assistant as a professional multi-tasking chef in a kitchen. Instead of standing completely still and staring at water waiting for it to boil, the chef cuts vegetables, preheats the oven, and checks a recipe at the exact same time. The `asyncio` system lets V.E.C.T.O.R. continuously stream audio from your microphone, play speech back through your speakers, listen for typed terminal commands, and run background scripts simultaneously without ever freezing.
+| Type | Command / Rule | What Happens |
+| :--- | :--- | :--- |
+| **Terminal Switches** | `/text` · `/voice` · `/mute` or `/mic` · `/sleep` | Switch to typing, switch back to mic, mute mic, or enter `"Hey Vector"` standby |
+| **Standby vs. Exit** | `"Vector standby mode"` vs. `"Shut down Vector"` | Standby sleeps locally on CPU; Shut down closes the program completely |
+| **Must Confirm First** | Delete/overwrite files, temp cleanup/optimize, kill processes, shut down/restart PC | Blocked until you verbally confirm |
+| **Hardware Checks** | Flight controllers & generated PCBs | Always remove propellers before motor tests. Before ordering any PCB, widen high-current `5V`/BEC tracks (default `0.35 mm`), check clearances/holes, and clear copper under the ESP32 Wi-Fi antenna in KiCad |
 
-### 2. Real-Time Bidirectional Streaming (WebSockets)
-* **The Concept:** Most internet operations use standard HTTP requests, which work like sending letters through the mail: you send a request, wait, and get a reply back. V.E.C.T.O.R. utilizes a *WebSocket* connection for its voice feature.
-* **How it works here:** WebSockets work exactly like an open, live phone call. Once the connection is built between V.E.C.T.O.R. and the AI network servers, data flows back and forth continuously in tiny fragments. This lets the assistant hear your words and interrupt its own speaking instantly if you start talking over it, resulting in natural conversation without frustrating delays.
-
-### 3. Path-Isolation and Directory Sandboxing
-* **The Concept:** When an AI tool is given the power to read or delete files on a computer, there is a risk it could misunderstand a command and modify critical operating system files. To stop this, V.E.C.T.O.R. uses *Path Sandboxing* via the `pathlib` utility.
-* **How it works here:** The program creates a strict "Safe Zone" filter. When you ask it to view or delete a file, the system instantly calculates the exact, absolute path of that file. If the file lives outside your designated safe folders (like the Desktop or Documents), the system flags it as an illegal operation and locks it down. It acts like a security guard drawing a physical line that the assistant is barred from crossing.
-
-### 4. In-Memory Binary Serialization (`io.BytesIO`)
-* **The Concept:** Usually, when a program takes a screenshot, it has to save that picture onto your computer's hard drive as a `.png` or `.jpg` file, and then open it back up to read it. Doing this constantly wastes time and clutters your computer with junk files.
-* **How it works here:** V.E.C.T.O.R. captures your monitor screen and transforms the picture directly into raw binary numbers (zeros and ones) stored temporarily inside your computer's RAM (volatile memory). This is called *In-Memory Serialization*. The AI looks at this direct memory stream to see what is on your screen and discards it instantly when done, meaning no actual image files are ever written to your physical storage.
-
-### 5. Resilient Failover & Graceful Degradation
-* **The Concept:** External internet systems and APIs go down or become busy all the time. A fragile application will crash immediately if a server fails to respond. V.E.C.T.O.R. is engineered around the principle of *Graceful Degradation*.
-* **How it works here:** The project implements automated redundancy safety nets. For instance, if the primary high-end search engine fails or hits a rate limit, the program doesn't give up. It instantly catches the error behind the scenes and switches to an alternate public web scraper tool. You still get your answer seamlessly, and the system stays fully stable.
-
-### 6. Fuzzy String Matching
-* **The Concept:** Computers are usually unforgiving—if you tell them to open a program named "Google Chrome" but you type "chrome" or make a typo, a standard system will fail to find it. V.E.C.T.O.R. utilizes *Fuzzy Matching* logic.
-* **How it works here:** When you speak or type a command to open or close an application, the assistant analyzes the text pattern and scores it against all your installed programs. It calculates a similarity percentage, meaning it can confidently launch the correct tool even if you misspell it, stutter, or use short nicknames.
+### Things You Can Say
+| Category | Example |
+| :--- | :--- |
+| **Everyday & PC** | *"Check system health."* · *"Turn on dark mode and set brightness to 40."* · *"Snap VS Code left."* |
+| **Web & Media** | *"What's the weather in Kolkata?"* · *"Search the latest Python 3.13 news."* · *"Play a YouTube video on BLDC motors."* |
+| **Office & Code** | *"Make a 5-slide dark PowerPoint on solar energy with images."* · *"Write and run a Python script to plot a sine wave."* |
+| **Circuits & PCBs** | *"Open Falstad and build an RC filter."* · *"Run an LTspice Bode plot for a series RLC circuit."* · *"Design a PCB named Power_LED_Board with a 2-pin 5V terminal, 100 µF cap, 330 Ω resistor, and LED."* |
 
 ---
 
-## 🛠️ Combined Setup & Installation Guide
+## Quick Start
 
-Run this single, unified code block in your Windows command prompt (`cmd`) to download the files, install every package dependency, create your environment config file, and boot the core framework:
+**You need:** Windows 10/11 (x64) · Python 3.13 · Chrome or Edge *(for plot & 3D preview windows)* · Optional: **LTspice** & **KiCad 10**.
 
-```bash
-# 1. Clone the repository and enter the project folder
-git clone https://github.com/Sagnikganguly2006/V.E.C.T.O.R.-AI-Assistant.git
+```powershell
+# 1. Clone and open the folder
+git clone [https://github.com/Sagnikganguly2006/V.E.C.T.O.R.-AI-Assistant.git](https://github.com/Sagnikganguly2006/V.E.C.T.O.R.-AI-Assistant.git)
 cd V.E.C.T.O.R.-AI-Assistant
 
-# 2. Install all hardware wrappers, audio streaming drivers, and AI SDK packages
-pip install google-genai groq psutil pyautogui pyperclip screen-brightness-control AppOpener yfinance requests sounddevice pillow ddgs youtube_transcript_api selenium python-dotenv pywhatkit pynput
+# 2. Install Python packages
+pip install -r requirements.txt
 
-# 3. Create your secret configuration environment file
-echo. > .env
+# 3. Create your local .env file (never push .env to GitHub)
+New-Item -Path .env -ItemType File -Force
 
-# 4. Launch V.E.C.T.O.R.'s main controller interface
+# 4. Quick check that every module compiles cleanly
+python -m py_compile vector_master.py vector_controls.py vector_agent.py vector_browser.py vector_vision.py vector_builder.py vector_media.py vector_fetchers.py vector_files.py vector_spice.py vector_pcb.py
+
+# 5. Start V.E.C.T.O.R.
 python vector_master.py
 ```
 
-### 🔑 Final Step: Add Your Secret Keys
-Before executing the last startup script, open the newly created `.env` file in Notepad or any code text editor, paste the template configuration below, and swap the placeholder strings out for your unique authorization keys:
-
+**Paste your keys into `.env`:**
 ```env
-GROQ_API_KEY=your_secret_groq_api_key_here
-GEMINI_API_KEY=your_secret_gemini_api_key_here
-OPENWEATHER_API_KEY=your_secret_openweather_api_key_here
+# Required
+GEMINI_API_KEY=your_gemini_key
+
+# Add keys for the features you use
+GROQ_API_KEY=your_groq_key
+OPENWEATHER_API_KEY=your_openweather_key
+TAVILY_API_KEY=your_tavily_key
+
+# Optional overrides
+VECTOR_LIVE_MODEL=models/gemini-4-live
+VECTOR_MIC_THRESHOLD=680
+VECTOR_PCB_MODELS=gemini-3.1-flash-lite,gemma-4-31b-it,gemma-4-26b-a4b-it
 ```
 
----
+<details>
+<summary><b>One-Click Desktop Shortcut (<code>Launch_VECTOR.bat</code>)</b></summary>
 
-🚀 Instant One-Click Desktop Deployment
-To access your environment with one click from your screen just like the Stark Mainframe, create a shortcut script named Launch_VECTOR.bat on your desktop and paste the following directory launcher inside it:
-```Code Snippet
+```bat
 @echo off
 title V.E.C.T.O.R. Mainframe
-cd /d "C:\paste_your_path"
+cd /d "C:\path\to\V.E.C.T.O.R.-AI-Assistant"
 python vector_master.py
 pause
 ```
-
-
-
-## 🎮 Interface Controls & Safety Systems
-
-### Live Terminal Command Switches
-While the application loop is fully active in your terminal, click inside the window to execute quick keyboard instructions:
-* `/text` — Disables microphone tracking loops and puts the system into text stream mode (manually type instructions).
-* `/voice` — Instantly reactivates full hardware microphone scanning for real-time live vocal synchronization.
-* `/mute` or `/mic` — Toggles your local microphone sensor state on or off immediately when you need quick room privacy.
-
-### 🔒 Strict Verbal Approval Guards
-To ensure you remain in total control of your computer, V.E.C.T.O.R. implements a strict **Safety Protocol**. It is programmatically blocked from finishing any high-risk system command without your explicit permission. If you command it to:
-1. Erase files, wipe directories, or overwrite existing information.
-2. Run deep performance optimizations or wipe temporary cache lines.
-3. Force-close or terminate active background system processes.
-4. Shut down or restart the physical computer hardware.
-
-The system will automatically halt, speak out loud to you, and request confirmation. The entire execution path will be safely bypassed unless you give an explicit answer like **"yes"** or **"proceed"**.
+</details>
 
 ---
 
-## 📂 Detailed File Directory Map
+<details>
+<summary><b>Tested Local Results (LTspice & KiCad 10)</b></summary>
 
-```bash
-Project-VECTOR/
-│
-├── vector_master.py        # Central nervous system. Handles asyncio loops, audio queues, and routers.
-├── vector_audio.py         # Vocal controls. Handles standby states and microphone listening triggers.
-├── vector_controls.py      # Physical hands. Runs diagnostic checks, controls processes, and simulates inputs.
-├── vector_builder.py       # Coding and planning brain. Writes raw source files and technical plans.
-├── vector_files.py         # Local workspace manager. Controls sandboxed file reads and recycle paths.
-├── vector_vision.py        # Optical recognition eye. Grabs memory snapshots for visual analysis.
-├── vector_media.py         # Web browser networker. Coordinates web searches and YouTube integrations.
-├── vector_fetchers.py      # Information sensors. Tracks live weather, market trackers, and RSS feeds.
-├── vector_communication.py # Hidden network driver. Manages background web-drivers and mail endpoints.
-│
-├── vector_identity.txt     # Profile parameters. Establishes the premium tone and slow pacing rules.
-├── vector_memory.db        # Persistent SQLite storage data layer that tracks long-term memories.
-└── .env                    # Secure hidden workspace file mapping private API keys.
-```
+| Test | Setup | Verified Output |
+| :--- | :--- | :--- |
+| **`Quad_FC_Shield`** *(KiCad 10.0.9)* | `73.7 × 54.6 mm`, 2-layer FR4, 11 parts (ESP32 30-pin, MPU6050, 4× ESC, ELRS/CRSF, 5V terminal, LED + 330 Ω, 100 µF) + 4 M3 holes | **12** nets · **28/28** routed (`131` tracks, `6` vias) · **3** filled `GND` polygons · **0 ERC errors** (22 warnings) · **0 DRC errors** (15 warnings) · **9** Gerber/drill files, `506 B` BOM, Top + Bottom 3D HTML viewer |
+| **`Series_RLC_Bode`** *(LTspice voice run)* | `R = 100 Ω`, `L = 10 mH`, `C = 100 nF`, AC sweep `100 Hz – 100 kHz` | Worked on first try · `V(out)` peaked at **10.11 dB** near **4.90 kHz** — slightly below ideal resonance `1/(2π√LC) ≈ 5.03 kHz` because `R` damps the peak |
+
+</details>
+
+<details>
+<summary><b>Project Files, Outputs & Old/Replaced Modules</b></summary>
+
+| File | Role |
+| :--- | :--- |
+| `vector_master.py` | Main async loop, offline wake-word ear, voice stream, tool router & SQLite memory |
+| `vector_controls.py` | `VectorHands` + `VectorControls` (OS settings, windows, UI, jobs, Office & verified images) |
+| `vector_agent.py` | Desktop Vision-Action agent (pause/resume) |
+| `vector_browser.py` | Playwright browser & web-simulator agent |
+| `vector_builder.py` | `.py`/`.cpp`/`.c` writer, `run_code` auto-fixer & project planner |
+| `vector_files.py` | Safe-folder file manager with Recycle Bin deletion |
+| `vector_vision.py` | RAM-only screen capture & visual Q&A |
+| `vector_media.py` | Tavily web search, URL opener & YouTube player |
+| `vector_fetchers.py` | OpenWeather, Google News RSS, stocks/crypto & time/date |
+| `vector_spice.py` | Offline LTspice + `PyLTSpice` runner & dark-theme plotter (`Desktop\VECTOR_Simulations\`) |
+| `vector_pcb.py` | Offline KiCad 10 PCB builder, autorouter, GND pours & 3D preview (`Desktop\VECTOR_PCB\`) |
+| `requirements.txt` · `vector_identity.txt` | Package list and optional persona/tone file |
+| `.env` · `vector_memory.db` | Local API keys and memory database **(keep out of Git)** |
+
+**Replaced / Retired from earlier versions:**
+* `vector_audio.py` (`ctrl+space` hotkey) → replaced by the built-in offline `"Hey Vector"` listener in `vector_master.py`.
+* `vector_communication.py` (WhatsApp Web / email drafts) & YouTube transcript summarizer → currently unwired / not imported in `vector_master.py`.
+
+</details>
 
 ---
 
-## 👥 System Metadata and Credits
-* **Architect / Core Programmer:** Sagnik Ganguly
-* **Development Platform Target:** Windows OS Infrastructure (10/11 x64 architecture)
-* **Underlying AI Infrastructure:** Gemini 2.5 Flash Native Live Audio Preview, Gemini 2.5 Flash & Llama-3.3-70b-Versatile
+<div align="center">
+
+Built by **Sagnik Ganguly** · Windows 10/11 · Python 3.13  
+<sub>Never commit <code>.env</code> or <code>vector_memory.db</code>.</sub>
+
+</div>
