@@ -23,6 +23,8 @@ from vector_vision import VectorVision
 from vector_files import VectorFiles
 from vector_agent import VectorAgent
 from vector_browser import VectorBrowser
+from vector_spice import VectorSpice
+from vector_pcb import VectorPCB
 
 load_dotenv()
 
@@ -107,6 +109,8 @@ class VectorLiveSystem:
         self.files = VectorFiles(self.dummy_senses)
         self.agent = VectorAgent(self.dummy_senses, self.controls)
         self.browser = VectorBrowser(self.dummy_senses, self.controls, self.agent)
+        self.spice = VectorSpice(self.dummy_senses)
+        self.pcb = VectorPCB(self.dummy_senses)
 
         # Database Setup
         self.db_conn = sqlite3.connect("vector_memory.db", check_same_thread=False)
@@ -407,13 +411,20 @@ class VectorLiveSystem:
             "- NEVER say 'Updated your profile', 'Saved revised file', or 'Updated theme' unless a tool actually executed and returned success.\n"
             "- If any tool returns an error, NEVER pretend it succeeded—either immediately call the tool again with a corrected parameter or honestly tell the Boss what failed.\n"
             "- If the Boss asks what you remember about a topic and you are unsure, call manage_memory(action='list') to verify.\n\n"
+            "ENGINEERING SIMULATION & PCB ROUTING RULE (CRITICAL):\n"
+            "- Pick the exact engineering engine that fits the Boss's request:\n"
+            "  1. DATASHEET-LEVEL PHYSICS, BODE PLOTS, THERMAL & NOISE ('run_ltspice_simulation'): Whenever the Boss asks for LTspice, Bode plots, frequency response, exact component models, power dissipation, thermal/temperature sweeps, or noise analysis, ALWAYS call 'run_ltspice_simulation' directly. It runs locally in LTspice, computes exact metrics, and opens a clean plot automatically—NEVER use 'do_computer_task' or a browser for LTspice.\n"
+            "  2. KICAD 10 PCB DESIGN, AUTO-ROUTING, ERC/DRC & GERBERS ('kicad_pcb_action'):\n"
+            "     - Whenever the Boss asks to DESIGN or BUILD a populated PCB with components (e.g. ESP32 flight controller shield, sensor carrier, LED/regulator board), ALWAYS call kicad_pcb_action(action='design_board', goal=..., project_name=..., board_width_mm=..., board_height_mm=...). It automatically generates the populated schematic, places real footprints on a 2-layer FR4 board, auto-routes copper tracks, runs ERC + DRC, exports Gerbers + BOM, and pops open a 3D green PCB preview + fab_output folder.\n"
+            "     - Use action='create_project' ONLY if the Boss explicitly asks for an empty blank board outline.\n"
+            "     - Use action='run_erc', 'run_drc', 'export_fab', or 'open_project' for checks, exports, or opening boards in KiCad.\n"
+            "     - After exporting fabrication files, always remind the Boss to manually inspect power trace widths, clearances, and mounting holes in KiCad before ordering.\n"
+            "  3. QUICK INTERACTIVE ANALOG/AC/DC DEMOS ('automate_browser_task'): Whenever the Boss asks for Falstad or a quick visual interactive circuit animation with moving current dots, open Falstad CircuitJS ('https://www.falstad.com/circuit/circuitjs.html') via 'automate_browser_task'.\n"
+            "  4. Always respect whichever specific simulator or tool the Boss explicitly names.\n\n"
             "UNIVERSAL DESKTOP & BROWSER AUTOMATION RULE:\n"
-            "- You can work inside ANY desktop application OR ANY browser website (such as Google Slides, Falstad CircuitJS, Wokwi, CircuitLab, EasyEDA, Tinkercad, Cirkit Designer, KiCad, LTspice, Betaflight, Word, Excel, PowerPoint, Notion, VS Code, or custom software):\n"
-            "  1. BROWSER WEB APPS & CIRCUIT SIMULATORS ('automate_browser_task'): Whenever the Boss wants to build or simulate a circuit or use a web app, pick the simulator that works best for the job—NEVER force Cirkit Designer unless the Boss specifically asks for it.\n"
-            "     - For analog/AC/DC/RLC circuit simulation, prefer Falstad CircuitJS ('https://www.falstad.com/circuit/circuitjs.html') because circuits can be built accurately via 'File -> Import From Text...' or keyboard shortcuts.\n"
-            "     - For ESP32 or Arduino microcontroller circuits, prefer Wokwi ('https://wokwi.com').\n"
-            "     - Always respect whichever simulator or website the Boss specifically requests.\n"
-            "  2. ANY DESKTOP APP OR OPEN WINDOW ('do_computer_task'): Whenever the Boss wants to operate any desktop software or custom canvas, call 'do_computer_task(goal=..., app_or_window=..., max_steps=...)' for grid-guided See -> Decide -> Act -> Verify automation.\n"
+            "- You can work inside ANY desktop application OR ANY browser website (such as Google Slides, Falstad CircuitJS, Wokwi, CircuitLab, EasyEDA, Tinkercad, Cirkit Designer, Betaflight, Word, Excel, PowerPoint, Notion, VS Code, or custom software):\n"
+            "  1. BROWSER WEB APPS ('automate_browser_task'): Never force Cirkit Designer unless the Boss specifically asks for it.\n"
+            "  2. ANY DESKTOP APP OR OPEN WINDOW ('do_computer_task'): Whenever the Boss wants to operate any desktop software or custom canvas without a dedicated tool, call 'do_computer_task(goal=..., app_or_window=..., max_steps=...)' for grid-guided See -> Decide -> Act -> Verify automation.\n"
             "  3. LIVE OFFICE & PRESENTATION QUALITY ('automate_office_app'): For native desktop presentations (app_type='presentation'), documents (app_type='document'), or spreadsheets (app_type='spreadsheet'), ALWAYS make ONE single batched 'automate_office_app' call—NEVER fire multiple parallel 'automate_office_app' calls for individual slides.\n"
             "     - 'automate_office_app' ALREADY saves the file locally to Desktop automatically—NEVER call click_ui_element('Save') or touch PowerPoint's AutoSave/OneDrive toolbar afterward.\n"
             "     - Write rich, informative bullets formatted as 'Key Concept: clear 1-sentence explanation with real detail' (3-4 substantive bullets per slide, NOT vague 3-word labels).\n"
@@ -455,6 +466,43 @@ class VectorLiveSystem:
         )
 
         tool_declarations = [
+            {
+                "name": "run_ltspice_simulation",
+                "description": "Offline datasheet-level circuit physics engine using LTspice + PyLTSpice. Use for transient (.tran), AC Bode plots (.ac), thermal/temperature sweeps (.step temp), noise analysis (.noise), real component models, and power dissipation checks. Saves results in Desktop/VECTOR_Simulations and opens a clean plot automatically.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "goal": {"type": "STRING", "description": "Detailed circuit and analysis description (component values, sources, transient/AC Bode/temperature/noise request)."},
+                        "netlist": {"type": "STRING", "description": "Optional raw LTspice .cir netlist if exact SPICE lines are supplied."},
+                        "project_name": {"type": "STRING", "description": "Short folder/file label such as 'RLC_Bode' or 'MOSFET_Thermal'."},
+                        "traces": {
+                            "type": "ARRAY",
+                            "description": "Optional list of node voltages or branch currents to plot (e.g. ['V(out)', 'I(R1)']).",
+                            "items": {"type": "STRING"},
+                        },
+                        "open_plot": {"type": "BOOLEAN", "description": "Open the saved matplotlib plot cleanly (default True)."},
+                        "open_in_ltspice": {"type": "BOOLEAN", "description": "Also launch the .cir file inside the LTspice desktop GUI (default False)."},
+                    },
+                    "required": ["goal"],
+                },
+            },
+            {
+                "name": "kicad_pcb_action",
+                "description": "Offline KiCad 10 PCB & schematic automation engine powered by kicad-cli. Supports full AI PCB design with populated schematics, placed footprints, 2-layer auto-routing, ERC/DRC checks, Gerber/BOM export, and 3D green PCB preview popup ('design_board'), plus blank outlines ('create_project'), 'run_erc', 'run_drc', 'export_fab', and 'open_project'.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "description": "One of: 'design_board', 'create_project', 'run_erc', 'run_drc', 'export_fab', 'open_project', or 'version'."},
+                        "goal": {"type": "STRING", "description": "Full component and wiring description when action='design_board' (e.g. '30-pin ESP32 flight controller shield with MPU6050, 4 ESC headers, 5V screw terminal, and power LED')."},
+                        "project_name": {"type": "STRING", "description": "Name of the KiCad project (used with 'design_board' or 'create_project')."},
+                        "target_path": {"type": "STRING", "description": "Project name, folder, or .kicad_sch/.kicad_pcb/.kicad_pro file path (used with 'run_erc', 'run_drc', 'export_fab', 'open_project')."},
+                        "board_width_mm": {"type": "NUMBER", "description": "Board outline width in mm (optional for 'design_board', default 50 for 'create_project')."},
+                        "board_height_mm": {"type": "NUMBER", "description": "Board outline height in mm (optional for 'design_board', default 40 for 'create_project')."},
+                        "open_in_kicad": {"type": "BOOLEAN", "description": "For 'design_board': also launch KiCad GUI in addition to the 3D PNG preview (default False). For 'create_project' / 'export_fab': auto-open output (default True)."},
+                    },
+                    "required": ["action"],
+                },
+            },
             {"name": "check_weather", "description": "Check live weather, temperature, and forecast for any city via OpenWeather.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}},
             {"name": "get_time_and_date", "description": "Get current time and date.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "get_market_price", "description": "Get stock or crypto prices.", "parameters": {"type": "OBJECT", "properties": {"symbol": {"type": "STRING"}}, "required": ["symbol"]}},
@@ -619,7 +667,59 @@ class VectorLiveSystem:
 
         result = "Action completed."
         try:
-            if name == "check_weather":
+            if name == "run_ltspice_simulation":
+                result = await asyncio.to_thread(
+                    self.spice.run_simulation,
+                    args.get("goal", ""),
+                    args.get("netlist", ""),
+                    args.get("project_name", ""),
+                    args.get("traces"),
+                    bool(args.get("open_plot", True)),
+                    bool(args.get("open_in_ltspice", False)),
+                )
+            elif name == "kicad_pcb_action":
+                pcb_act = (args.get("action") or "").lower().strip()
+                target = args.get("target_path") or args.get("project_name") or ""
+                if pcb_act == "design_board":
+                    result = await asyncio.to_thread(
+                        self.pcb.design_board,
+                        args.get("goal", ""),
+                        args.get("project_name") or target or "",
+                        float(args.get("board_width_mm", 0.0) or 0.0),
+                        float(args.get("board_height_mm", 0.0) or 0.0),
+                        None,
+                        True,
+                        True,
+                        bool(args.get("open_in_kicad", False)),
+                    )
+                elif pcb_act == "create_project":
+                    auto_open = bool(args.get("open_in_kicad", True))
+                    result = await asyncio.to_thread(
+                        self.pcb.create_project,
+                        args.get("project_name") or target or "VECTOR_Board",
+                        float(args.get("board_width_mm", 50.0) or 50.0),
+                        float(args.get("board_height_mm", 40.0) or 40.0),
+                        auto_open,
+                    )
+                elif pcb_act == "run_erc":
+                    result = await asyncio.to_thread(self.pcb.run_erc, target)
+                elif pcb_act == "run_drc":
+                    result = await asyncio.to_thread(self.pcb.run_drc, target)
+                elif pcb_act == "export_fab":
+                    auto_open = bool(args.get("open_in_kicad", True))
+                    result = await asyncio.to_thread(
+                        self.pcb.export_fab,
+                        target,
+                        auto_open,
+                        auto_open,
+                    )
+                elif pcb_act == "open_project":
+                    result = await asyncio.to_thread(self.pcb.open_project, target)
+                elif pcb_act == "version":
+                    result = await asyncio.to_thread(self.pcb.get_version)
+                else:
+                    result = "Invalid kicad_pcb_action. Use: design_board, create_project, run_erc, run_drc, export_fab, open_project, or version."
+            elif name == "check_weather":
                 result = await asyncio.to_thread(self.fetchers.get_weather, args.get("city", "Kolkata"))
             elif name == "get_time_and_date":
                 result = await asyncio.to_thread(self.fetchers.get_time_and_date)

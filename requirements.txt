@@ -10,4 +10,7 @@ Pillow
 playwright
 groq
 requests
-tavily-python
+tavily-pythonPyLTSpice
+matplotlib
+numpy
+PyLTSpice
