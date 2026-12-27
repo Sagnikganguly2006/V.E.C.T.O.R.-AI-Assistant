@@ -1,5 +1,6 @@
 import glob
 import heapq
+import html
 import json
 import math
 import os
@@ -43,7 +44,8 @@ class VectorPCB:
     """
     Offline KiCad 10 schematic & PCB design engine powered by Gemini + kicad-cli.
     Generates populated KiCad schematics and 2-layer auto-routed PCBs with a full
-    1.6mm FR4 stackup, runs ERC/DRC, exports Gerbers + BOM, and auto-opens a 3D PNG preview.
+    1.6mm FR4 stackup, GND copper pours (filled via KiCad's bundled pcbnew),
+    runs ERC/DRC, exports Gerbers + BOM, and auto-opens Top + Bottom 3D previews.
     """
 
     def __init__(self, senses_module=None):
@@ -52,6 +54,7 @@ class VectorPCB:
         os.makedirs(self.pcb_root, exist_ok=True)
         self.kicad_cli = self._find_kicad_tool("kicad-cli.exe")
         self.kicad_gui = self._find_kicad_tool("kicad.exe")
+        self.kicad_python = self._find_kicad_tool("python.exe")
         self.viewer_browser = self._find_viewer_browser()
 
         self.api_key = os.getenv("GEMINI_API_KEY")
@@ -106,14 +109,17 @@ class VectorPCB:
                 return path
         return ""
 
-    def _open_preview_cleanly(self, preview_path: str) -> None:
+    def _open_preview_cleanly(self, preview_path: str, wide: bool = False) -> None:
         if not preview_path or not os.path.isfile(preview_path):
             return
         try:
             if self.viewer_browser:
                 file_uri = Path(preview_path).resolve().as_uri()
+                cmd = [self.viewer_browser, f"--app={file_uri}"]
+                if wide:
+                    cmd.append("--window-size=1440,760")
                 subprocess.Popen(
-                    [self.viewer_browser, f"--app={file_uri}"],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -738,9 +744,126 @@ class VectorPCB:
         return segments, vias, routed_links, total_links
 
     # ==========================================================
+    # GND COPPER POUR HELPERS (ZONE GENERATION + NATIVE FILL)
+    # ==========================================================
+    def _find_gnd_net(self, net_name_to_id: dict):
+        lower_map = {k.lower(): (k, v) for k, v in net_name_to_id.items()}
+        for candidate in ("gnd", "agnd", "dgnd", "pgnd"):
+            if candidate in lower_map:
+                return lower_map[candidate]
+        return "", 0
+
+    def _build_gnd_pour_blocks(
+        self,
+        gnd_name: str,
+        gnd_id: int,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        pour_layers=("F.Cu", "B.Cu"),
+        inset_mm: float = 0.5,
+        clearance_mm: float = 0.3,
+        min_thickness_mm: float = 0.25,
+        thermal_gap_mm: float = 0.3,
+        thermal_bridge_mm: float = 0.35,
+    ) -> list:
+        safe_gnd = gnd_name.replace('"', "")
+        zx0 = round(x0 + inset_mm, 2)
+        zy0 = round(y0 + inset_mm, 2)
+        zx1 = round(x1 - inset_mm, 2)
+        zy1 = round(y1 - inset_mm, 2)
+        if zx1 <= zx0 or zy1 <= zy0:
+            return []
+
+        blocks = []
+        for layer in pour_layers:
+            if layer not in ("F.Cu", "B.Cu"):
+                continue
+            blocks.append(
+                f'  (zone\n'
+                f'    (net {gnd_id})\n'
+                f'    (net_name "{safe_gnd}")\n'
+                f'    (layer "{layer}")\n'
+                f'    (uuid "{uuid.uuid4()}")\n'
+                f'    (hatch edge 0.5)\n'
+                f'    (connect_pads\n'
+                f'      (clearance {clearance_mm:.2f})\n'
+                f'    )\n'
+                f'    (min_thickness {min_thickness_mm:.2f})\n'
+                f'    (filled_areas_thickness no)\n'
+                f'    (fill\n'
+                f'      (thermal_gap {thermal_gap_mm:.2f})\n'
+                f'      (thermal_bridge_width {thermal_bridge_mm:.2f})\n'
+                f'    )\n'
+                f'    (polygon\n'
+                f'      (pts\n'
+                f'        (xy {zx0:.2f} {zy0:.2f})\n'
+                f'        (xy {zx1:.2f} {zy0:.2f})\n'
+                f'        (xy {zx1:.2f} {zy1:.2f})\n'
+                f'        (xy {zx0:.2f} {zy1:.2f})\n'
+                f'      )\n'
+                f'    )\n'
+                f'  )'
+            )
+        return blocks
+
+    def _fill_zones_with_kicad(self, pcb_path: str):
+        if not self.kicad_python:
+            return False, 0, "KiCad bundled python.exe not found (open PCB in KiCad and press B to fill zones)."
+
+        fill_script = (
+            "import sys, pcbnew\n"
+            "path = sys.argv[1]\n"
+            "board = pcbnew.LoadBoard(path)\n"
+            "filler = pcbnew.ZONE_FILLER(board)\n"
+            "filler.Fill(board.Zones())\n"
+            "pcbnew.SaveBoard(path, board)\n"
+        )
+        try:
+            res = subprocess.run(
+                [self.kicad_python, "-c", fill_script, pcb_path],
+                cwd=os.path.dirname(pcb_path),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return False, 0, "Zone filler timed out after 60s."
+        except Exception as e:
+            return False, 0, f"Zone filler launch error: {e}"
+
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            last_line = detail.splitlines()[-1] if detail else f"exit code {res.returncode}"
+            return False, 0, f"Zone filler failed ({last_line}) — open PCB in KiCad and press B to fill."
+
+        try:
+            with open(pcb_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            poly_count = content.count("(filled_polygon")
+        except Exception as e:
+            return False, 0, f"Could not verify filled zone polygons: {e}"
+
+        if poly_count > 0:
+            return True, poly_count, f"filled {poly_count} copper polygon(s)"
+        return False, 0, "Zone filler ran, but no filled_polygon data was written (press B in KiCad to inspect)."
+
+    # ==========================================================
     # KICAD 10 FILE WRITERS (.kicad_pro, .kicad_sch, .kicad_pcb)
     # ==========================================================
-    def _write_kicad_project_files(self, slug: str, proj_dir: str, layout: dict, net_name_to_id: dict, segments: list, vias: list):
+    def _write_kicad_project_files(
+        self,
+        slug: str,
+        proj_dir: str,
+        layout: dict,
+        net_name_to_id: dict,
+        segments: list,
+        vias: list,
+        add_gnd_pour: bool = True,
+        pour_layers=("F.Cu", "B.Cu"),
+    ):
         pro_path = os.path.join(proj_dir, f"{slug}.kicad_pro")
         sch_path = os.path.join(proj_dir, f"{slug}.kicad_sch")
         pcb_path = os.path.join(proj_dir, f"{slug}.kicad_pcb")
@@ -889,7 +1012,7 @@ class VectorPCB:
             f'(kicad_sch\n'
             f'  (version 20231120)\n'
             f'  (generator "vector_pcb")\n'
-            f'  (generator_version "2.2")\n'
+            f'  (generator_version "2.3")\n'
             f'  (uuid "{root_sch_uuid}")\n'
             f'  (paper "A4")\n'
             f'  (title_block\n'
@@ -1008,11 +1131,25 @@ class VectorPCB:
             for vx, vy, nid in vias
         ]
 
+        zone_blocks = []
+        if add_gnd_pour:
+            gnd_name, gnd_id = self._find_gnd_net(net_name_to_id)
+            if gnd_id > 0:
+                zone_blocks = self._build_gnd_pour_blocks(
+                    gnd_name=gnd_name,
+                    gnd_id=gnd_id,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    pour_layers=tuple(pour_layers or ("F.Cu", "B.Cu")),
+                )
+
         pcb_content = (
             '(kicad_pcb\n'
             '  (version 20240108)\n'
             '  (generator "vector_pcb")\n'
-            '  (generator_version "2.2")\n'
+            '  (generator_version "2.3")\n'
             '  (general\n'
             '    (thickness 1.6)\n'
             '    (legacy_teardrops no)\n'
@@ -1058,12 +1195,143 @@ class VectorPCB:
             + "\n".join(fp_blocks) + "\n"
             + "\n".join(seg_blocks) + "\n"
             + "\n".join(via_blocks) + "\n"
-            ')\n'
+            + ("\n".join(zone_blocks) + "\n" if zone_blocks else "")
+            + ')\n'
         )
         with open(pcb_path, "w", encoding="utf-8") as f:
             f.write(pcb_content)
 
         return pro_path, sch_path, pcb_path
+
+    # ==========================================================
+    # 3D PREVIEW RENDERERS (TOP + BOTTOM SIDE-BY-SIDE)
+    # ==========================================================
+    def _render_side_preview(self, pcb_file: str, fab_dir: str, stem: str, side: str):
+        proj_dir = os.path.dirname(pcb_file)
+        png_path = os.path.join(fab_dir, f"{stem}_3d_{side}.png")
+        p_code, _, p_err = self._run_cli(
+            [
+                "pcb", "render",
+                "--side", side,
+                "--background", "opaque",
+                "--width", "1600",
+                "--height", "1200",
+                "-o", png_path,
+                pcb_file,
+            ],
+            cwd=proj_dir,
+        )
+        if p_code == 0 and os.path.isfile(png_path):
+            return png_path, ""
+
+        note = f" ({side} 3D fallback: {p_err})" if p_err else f" ({side} 3D fallback)"
+        svg_path = os.path.join(fab_dir, f"{stem}_{side}.svg")
+        layers = "F.Cu,B.Cu,F.SilkS,Edge.Cuts" if side == "top" else "B.Cu,B.SilkS,Edge.Cuts"
+        s_code, _, _ = self._run_cli(
+            [
+                "pcb", "export", "svg",
+                "-o", svg_path,
+                "-l", layers,
+                "--black-and-white",
+                "--page-size-mode", "2",
+                pcb_file,
+            ],
+            cwd=proj_dir,
+        )
+        if s_code == 0 and os.path.isfile(svg_path):
+            return svg_path, note
+        return "", note
+
+    def _write_3d_preview_html(self, fab_dir: str, stem: str, top_path: str, bottom_path: str) -> str:
+        viewer_path = os.path.join(fab_dir, f"{stem}_3d_preview.html")
+        safe_title = html.escape(stem)
+        top_file = html.escape(os.path.basename(top_path), quote=True)
+        bottom_file = html.escape(os.path.basename(bottom_path), quote=True)
+
+        doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title} — Top & Bottom 3D Preview</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 20px 24px 28px;
+    background: #141413;
+    color: #f0ece2;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }}
+  header {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    border-bottom: 1px solid #2e2d29;
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+  }}
+  h1 {{ margin: 0; font-size: 18px; font-weight: 600; color: #f0ece2; }}
+  .badge {{ font-size: 12px; color: #2ebd70; letter-spacing: 0.03em; }}
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    gap: 18px;
+  }}
+  .card {{
+    background: #1e1e1c;
+    border: 1px solid #2e2d29;
+    border-radius: 10px;
+    padding: 12px;
+  }}
+  .label {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #d65a3c;
+  }}
+  .label span {{ color: #8c877d; font-weight: 400; font-size: 12px; }}
+  a img {{
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 6px;
+    border: 1px solid #2e2d29;
+    cursor: zoom-in;
+  }}
+</style>
+</head>
+<body>
+  <header>
+    <h1>{safe_title} — 3D PCB Preview</h1>
+    <div class="badge">Click either view for full resolution</div>
+  </header>
+  <main class="grid">
+    <section class="card">
+      <div class="label">TOP SIDE <span>F.Cu · Silkscreen · Pads</span></div>
+      <a href="{top_file}" target="_blank" rel="noopener">
+        <img src="{top_file}" alt="{safe_title} top 3D view">
+      </a>
+    </section>
+    <section class="card">
+      <div class="label">BOTTOM SIDE <span>B.Cu · GND Copper Pour</span></div>
+      <a href="{bottom_file}" target="_blank" rel="noopener">
+        <img src="{bottom_file}" alt="{safe_title} bottom 3D view">
+      </a>
+    </section>
+  </main>
+</body>
+</html>
+"""
+        try:
+            with open(viewer_path, "w", encoding="utf-8") as f:
+                f.write(doc)
+            return viewer_path
+        except Exception:
+            return ""
 
     # ==========================================================
     # PUBLIC COMMANDS
@@ -1078,6 +1346,8 @@ class VectorPCB:
         auto_route: bool = True,
         open_preview: bool = True,
         open_in_kicad: bool = False,
+        add_gnd_pour: bool = True,
+        pour_layers=("F.Cu", "B.Cu"),
     ) -> str:
         if not self.kicad_cli:
             return "KiCad CLI was not found. Install KiCad 10 first."
@@ -1114,9 +1384,30 @@ class VectorPCB:
                 self.senses.speak(f"Placing {len(layout['components'])} parts and auto-routing 2-layer copper tracks...")
             segments, vias, routed_links, total_links = self._route_board(layout, net_name_to_id)
 
+        active_layers = tuple(pour_layers or ("F.Cu", "B.Cu"))
         pro_path, sch_path, pcb_path = self._write_kicad_project_files(
-            slug, proj_dir, layout, net_name_to_id, segments, vias
+            slug,
+            proj_dir,
+            layout,
+            net_name_to_id,
+            segments,
+            vias,
+            add_gnd_pour=add_gnd_pour,
+            pour_layers=active_layers,
         )
+
+        # Fill GND copper pour zones using KiCad's native pcbnew engine before DRC/exports
+        gnd_name, gnd_id = self._find_gnd_net(net_name_to_id)
+        if add_gnd_pour and gnd_id > 0:
+            if self.senses:
+                self.senses.speak(f"Filling {gnd_name} copper pour on {' + '.join(active_layers)}...")
+            filled_ok, _poly_count, fill_msg = self._fill_zones_with_kicad(pcb_path)
+            status_tag = "filled" if filled_ok else "unfilled"
+            pour_summary = f"GND Pour ({gnd_name} on {' + '.join(active_layers)}): {status_tag} — {fill_msg}"
+        elif add_gnd_pour:
+            pour_summary = "GND Pour: skipped (no GND net found in blueprint)"
+        else:
+            pour_summary = "GND Pour: disabled"
 
         erc_report = self.run_erc(sch_path)
         drc_report = self.run_drc(pcb_path)
@@ -1147,6 +1438,7 @@ class VectorPCB:
             f"Designed populated KiCad 10 PCB '{slug}' ({layout['width']:.1f}mm x {layout['height']:.1f}mm, 2-layer FR4).",
             f"- Components placed: {len(layout['components'])} (+ {len(layout['hole_offsets'])} M3 mounting holes)",
             f"- Nets & Routing: {len(net_name_to_id)} nets, {routed_links}/{total_links} connections auto-routed ({len(segments)} tracks, {len(vias)} vias)",
+            f"- {pour_summary}",
             f"- {erc_first}",
             f"- {drc_first}",
         ]
@@ -1168,7 +1460,9 @@ class VectorPCB:
         os.makedirs(proj_dir, exist_ok=True)
 
         layout = self._layout_components({"components": [], "mounting_holes": False}, forced_w=board_width_mm, forced_h=board_height_mm)
-        pro_path, sch_path, pcb_path = self._write_kicad_project_files(slug, proj_dir, layout, {}, [], [])
+        pro_path, sch_path, pcb_path = self._write_kicad_project_files(
+            slug, proj_dir, layout, {}, [], [], add_gnd_pour=False
+        )
 
         opened_note = ""
         if open_in_kicad and self.kicad_gui:
@@ -1304,7 +1598,7 @@ class VectorPCB:
         os.makedirs(gerber_dir, exist_ok=True)
 
         if self.senses:
-            self.senses.speak(f"Exporting Gerbers, drill files, and 3D board preview for {stem}...")
+            self.senses.speak(f"Exporting Gerbers, drill files, and Top + Bottom 3D previews for {stem}...")
 
         g_code, _g_out, g_err = self._run_cli(
             [
@@ -1346,39 +1640,20 @@ class VectorPCB:
             if b_code == 0 and os.path.isfile(cand_bom):
                 bom_path = cand_bom
 
-        preview_path = os.path.join(fab_dir, f"{stem}_3d_top.png")
-        p_code, _, p_err = self._run_cli(
-            [
-                "pcb", "render",
-                "--side", "top",
-                "--background", "opaque",
-                "--width", "1600",
-                "--height", "1200",
-                "-o", preview_path,
-                pcb_file,
-            ],
-            cwd=proj_dir,
-        )
-        render_note = ""
-        if p_code != 0 or not os.path.isfile(preview_path):
-            render_note = f" (3D render fallback: {p_err})" if p_err else ""
-            preview_path = os.path.join(fab_dir, f"{stem}_top.svg")
-            s_code, _, _ = self._run_cli(
-                [
-                    "pcb", "export", "svg",
-                    "-o", preview_path,
-                    "-l", "F.Cu,B.Cu,F.SilkS,Edge.Cuts",
-                    "--black-and-white",
-                    "--page-size-mode", "2",
-                    pcb_file,
-                ],
-                cwd=proj_dir,
-            )
-            if s_code != 0 or not os.path.isfile(preview_path):
-                preview_path = ""
+        top_path, top_note = self._render_side_preview(pcb_file, fab_dir, stem, "top")
+        bottom_path, bottom_note = self._render_side_preview(pcb_file, fab_dir, stem, "bottom")
 
-        if open_preview and preview_path:
-            self._open_preview_cleanly(preview_path)
+        combined_html = ""
+        if top_path and bottom_path:
+            combined_html = self._write_3d_preview_html(fab_dir, stem, top_path, bottom_path)
+
+        if open_preview:
+            if combined_html:
+                self._open_preview_cleanly(combined_html, wide=True)
+            elif top_path:
+                self._open_preview_cleanly(top_path)
+            elif bottom_path:
+                self._open_preview_cleanly(bottom_path)
         if open_folder:
             self._open_folder_cleanly(fab_dir)
 
@@ -1390,9 +1665,16 @@ class VectorPCB:
             lines.append(f"- Drill note: {d_err}")
         if bom_path:
             lines.append(f"- BOM CSV: {bom_path}")
-        if preview_path:
-            lines.append(f"- Board Preview Opened: {preview_path}{render_note}")
-        lines.append("Reminder: Always review power trace widths, clearances, and mounting holes in KiCad before ordering.")
+        if top_path:
+            lines.append(f"- Top 3D Preview: {top_path}{top_note}")
+        if bottom_path:
+            lines.append(f"- Bottom 3D Preview: {bottom_path}{bottom_note}")
+        if combined_html:
+            lines.append(f"- Combined Viewer Opened: {combined_html}")
+        lines.append(
+            "Reminder: Review power trace widths (especially 5V/BEC rails), clearances, mounting holes, "
+            "and ESP32 Wi-Fi antenna keepout area in KiCad before ordering."
+        )
         return "\n".join(lines)
 
     def open_project(self, target_path: str) -> str:
@@ -1413,6 +1695,7 @@ class VectorPCB:
 if __name__ == "__main__":
     pcb = VectorPCB()
     print("Detected KiCad CLI:", pcb.kicad_cli or "NOT FOUND")
+    print("Detected KiCad Python:", pcb.kicad_python or "NOT FOUND")
     print("Detected Preview Viewer:", pcb.viewer_browser or "Windows Default")
     print("KiCad Version:", pcb.get_version())
 
@@ -1546,11 +1829,13 @@ if __name__ == "__main__":
         ],
     }
 
-    print("\n--- Building Populated Quad_FC_Shield With Auto-Routing & 3D Preview ---")
+    print("\n--- Building Populated Quad_FC_Shield (GND Pour + Top/Bottom 3D Preview) ---")
     print(pcb.design_board(
         project_name="Quad_FC_Shield",
         blueprint=quad_fc_blueprint,
         auto_route=True,
         open_preview=True,
         open_in_kicad=False,
+        add_gnd_pour=True,
+        pour_layers=("F.Cu", "B.Cu"),
     ))
