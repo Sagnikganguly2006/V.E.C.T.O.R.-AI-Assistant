@@ -1,7 +1,8 @@
 import os
 import re
-import time
 import subprocess
+import textwrap
+import time
 from pathlib import Path
 import numpy as np
 import matplotlib
@@ -27,6 +28,13 @@ def _load_model_list(env_key: str, default_csv: str) -> list:
     raw = os.getenv(env_key, default_csv)
     models = [m.strip() for m in raw.split(",") if m.strip()]
     return models or [m.strip() for m in default_csv.split(",") if m.strip()]
+
+
+def _format_plot_title(title: str, max_width: int = 62) -> str:
+    clean = re.sub(r"\s+", " ", (title or "Circuit")).strip()
+    if len(clean) > 90:
+        clean = clean[:87].rsplit(" ", 1)[0] + "..."
+    return textwrap.fill(clean, width=max_width)
 
 
 class VectorSpice:
@@ -135,22 +143,34 @@ class VectorSpice:
     def _query_llm(self, prompt: str, system_instruction: str) -> str:
         if not self.client:
             raise RuntimeError("GEMINI_API_KEY missing in .env.")
+        transient_markers = (
+            "503", "unavailable", "high demand", "overloaded",
+            "429", "resource_exhausted", "rate limit", "timed out", "timeout",
+        )
         last_err = None
         for model_name in self.models:
-            try:
-                resp = self.client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.1,
-                    ),
-                )
-                if resp.text and resp.text.strip():
-                    return resp.text.strip()
-            except Exception as err:
-                last_err = err
-                continue
+            for retry_idx in range(3):
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.1,
+                        ),
+                    )
+                    if resp.text and resp.text.strip():
+                        return resp.text.strip()
+                except Exception as err:
+                    last_err = err
+                    err_low = str(err).lower()
+                    if any(tok in err_low for tok in transient_markers) and retry_idx < 2:
+                        wait_s = 2 * (retry_idx + 1)
+                        if self.senses:
+                            self.senses.speak(f"Model {model_name} busy; retrying in {wait_s}s...")
+                        time.sleep(wait_s)
+                        continue
+                    break
         raise RuntimeError(f"All SPICE generation models failed: {last_err}")
 
     def _generate_netlist(self, goal: str, error_feedback: str = "", previous_netlist: str = "") -> str:
@@ -250,6 +270,7 @@ class VectorSpice:
         steps = list(raw.get_steps()) or [0]
         chosen = self._pick_default_traces(trace_names, requested_traces)
         step_labels = log_info.get("step_labels", [])
+        safe_title = _format_plot_title(title)
 
         is_ac = "ac analysis" in plot_name or (trace_names and trace_names[0].lower() == "frequency" and "noise" not in plot_name)
         is_noise = "noise" in plot_name
@@ -258,8 +279,8 @@ class VectorSpice:
         plt.style.use("dark_background")
 
         if is_ac and chosen:
-            fig, (ax_mag, ax_ph) = plt.subplots(2, 1, figsize=(10, 6.5), sharex=True)
-            fig.suptitle(f"LTspice AC Bode Analysis: {title}", fontsize=13, fontweight="bold")
+            fig, (ax_mag, ax_ph) = plt.subplots(2, 1, figsize=(10, 6.8), sharex=True)
+            fig.suptitle(f"LTspice AC Bode Analysis: {safe_title}", fontsize=11.5, fontweight="bold", y=0.97)
 
             for tname in chosen:
                 tr = raw.get_trace(tname)
@@ -284,13 +305,15 @@ class VectorSpice:
             ax_ph.set_ylabel("Phase (deg)")
             ax_ph.set_xlabel("Frequency (Hz)")
             ax_ph.grid(True, which="both", alpha=0.25)
-            fig.tight_layout()
-            fig.savefig(plot_path, dpi=150)
+            if len(steps) > 1 or len(chosen) > 1:
+                ax_ph.legend(loc="best", fontsize=8)
+            fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.91])
+            fig.savefig(plot_path, dpi=150, bbox_inches="tight", pad_inches=0.14)
             plt.close(fig)
 
         elif is_noise and chosen:
-            fig, ax = plt.subplots(figsize=(10, 5.2))
-            fig.suptitle(f"LTspice Noise Spectral Density: {title}", fontsize=13, fontweight="bold")
+            fig, ax = plt.subplots(figsize=(10, 5.4))
+            fig.suptitle(f"LTspice Noise Spectral Density: {safe_title}", fontsize=11.5, fontweight="bold", y=0.97)
 
             for tname in chosen:
                 tr = raw.get_trace(tname)
@@ -305,16 +328,16 @@ class VectorSpice:
             ax.set_ylabel("Noise Density (V/√Hz)")
             ax.grid(True, which="both", alpha=0.25)
             ax.legend(loc="best", fontsize=8)
-            fig.tight_layout()
-            fig.savefig(plot_path, dpi=150)
+            fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.91])
+            fig.savefig(plot_path, dpi=150, bbox_inches="tight", pad_inches=0.14)
             plt.close(fig)
 
         else:
             n_sub = max(1, len(chosen))
-            fig, axes = plt.subplots(n_sub, 1, figsize=(10, 3.0 * n_sub + 1.0), sharex=True)
+            fig, axes = plt.subplots(n_sub, 1, figsize=(10, 3.0 * n_sub + 1.2), sharex=True)
             if n_sub == 1:
                 axes = [axes]
-            fig.suptitle(f"LTspice Simulation: {title}", fontsize=13, fontweight="bold")
+            fig.suptitle(f"LTspice Simulation: {safe_title}", fontsize=11.5, fontweight="bold", y=0.97)
             x_label = trace_names[0] if trace_names else "X"
 
             for ax, tname in zip(axes, chosen):
@@ -336,8 +359,8 @@ class VectorSpice:
                 ax.legend(loc="best", fontsize=8)
 
             axes[-1].set_xlabel(f"{x_label} (s)" if x_label.lower() == "time" else x_label)
-            fig.tight_layout()
-            fig.savefig(plot_path, dpi=150)
+            fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.91])
+            fig.savefig(plot_path, dpi=150, bbox_inches="tight", pad_inches=0.14)
             plt.close(fig)
 
         return {
