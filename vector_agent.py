@@ -1,3 +1,4 @@
+import vector_platform as vp
 import io
 import json
 import os
@@ -6,7 +7,10 @@ import time
 import ctypes
 import subprocess
 import threading
-import pyautogui
+try:
+    import pyautogui
+except Exception:
+    pyautogui = None
 import pyperclip
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageStat
@@ -16,7 +20,7 @@ from google.genai import types
 load_dotenv()
 
 VK_ESCAPE = 0x1B
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if vp.IS_WINDOWS else None
 
 
 def _load_model_list(env_key: str, default_csv: str) -> list:
@@ -54,8 +58,9 @@ class VectorAgent:
         self._saved_state = None
         self._stop_requested = False
         self._stop_proc = None
-        pyautogui.FAILSAFE = True
-        pyautogui.PAUSE = 0.06
+        if pyautogui is not None:
+            pyautogui.FAILSAFE = True
+            pyautogui.PAUSE = 0.06
 
     def request_stop(self):
         self._stop_requested = True
@@ -91,6 +96,8 @@ class VectorAgent:
         """Listens strictly for two-word stop phrases so background room speech never causes false stops."""
         self._stop_requested = False
         self._stop_voice_stop_listener()
+        if not vp.IS_WINDOWS:
+            return
         ps_script = (
             "try { "
             "Add-Type -AssemblyName System.Speech; "
@@ -150,7 +157,7 @@ class VectorAgent:
         if self._stop_requested:
             return "Voice stop received: halted immediately."
         try:
-            if user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+            if vp.is_escape_pressed():
                 return "Emergency stop: Escape key pressed."
             pos = pyautogui.position()
             if pos.x <= 4 and pos.y <= 4:

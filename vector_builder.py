@@ -1,3 +1,5 @@
+import shlex
+import vector_platform as vp
 import os
 import re
 import sys
@@ -463,14 +465,13 @@ class VectorBuilder:
         try:
             if ext == ".py":
                 runner_path = self._ensure_runner_helper()
-                cmd = f'cmd.exe /k ""{sys.executable}" "{runner_path}" "{target_path}" "{err_log_path}""'
-                subprocess.Popen(
-                    cmd,
-                    cwd=work_dir,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
+                if vp.IS_WINDOWS:
+                    cmd = f'cmd.exe /k ""{sys.executable}" "{runner_path}" "{target_path}" "{err_log_path}""'
+                    subprocess.Popen(cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                else:
+                    vp.launch_in_terminal(f"{shlex.quote(sys.executable)} {shlex.quote(runner_path)} {shlex.quote(target_path)} {shlex.quote(err_log_path)}", work_dir)
             elif ext == ".c":
-                exe_path = os.path.splitext(target_path)[0] + ".exe"
+                exe_path = os.path.splitext(target_path)[0] + (".exe" if vp.IS_WINDOWS else "")
                 compile_res = subprocess.run(
                     ["gcc", target_path, "-o", exe_path],
                     capture_output=True,
@@ -481,13 +482,12 @@ class VectorBuilder:
                     repaired, info = self._repair_code(target_path, compile_res.stderr.strip())
                     if repaired:
                         repair_notes.append(f"Auto-fixed C compiler error using {info}.")
-                subprocess.Popen(
-                    f'cmd.exe /k "gcc "{target_path}" -o "{exe_path}" && "{exe_path}""',
-                    cwd=work_dir,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
+                if vp.IS_WINDOWS:
+                    subprocess.Popen(f'cmd.exe /k "gcc "{target_path}" -o "{exe_path}" && "{exe_path}""', cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                else:
+                    vp.launch_in_terminal(f"gcc {shlex.quote(target_path)} -o {shlex.quote(exe_path)} && {shlex.quote(exe_path)}", work_dir)
             elif ext == ".cpp":
-                exe_path = os.path.splitext(target_path)[0] + ".exe"
+                exe_path = os.path.splitext(target_path)[0] + (".exe" if vp.IS_WINDOWS else "")
                 compile_res = subprocess.run(
                     ["g++", target_path, "-o", exe_path],
                     capture_output=True,
@@ -498,28 +498,24 @@ class VectorBuilder:
                     repaired, info = self._repair_code(target_path, compile_res.stderr.strip())
                     if repaired:
                         repair_notes.append(f"Auto-fixed C++ compiler error using {info}.")
-                subprocess.Popen(
-                    f'cmd.exe /k "g++ "{target_path}" -o "{exe_path}" && "{exe_path}""',
-                    cwd=work_dir,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
+                if vp.IS_WINDOWS:
+                    subprocess.Popen(f'cmd.exe /k "g++ "{target_path}" -o "{exe_path}" && "{exe_path}""', cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                else:
+                    vp.launch_in_terminal(f"g++ {shlex.quote(target_path)} -o {shlex.quote(exe_path)} && {shlex.quote(exe_path)}", work_dir)
             elif ext == ".js":
-                subprocess.Popen(
-                    f'cmd.exe /k "node "{target_path}""',
-                    cwd=work_dir,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
-            elif ext in (".bat", ".cmd"):
-                subprocess.Popen(
-                    f'cmd.exe /k ""{target_path}""',
-                    cwd=work_dir,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
+                if vp.IS_WINDOWS:
+                    subprocess.Popen(f'cmd.exe /k "node "{target_path}""', cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+                else:
+                    vp.launch_in_terminal(f"node {shlex.quote(target_path)}", work_dir)
+            elif ext in (".bat", ".cmd") and vp.IS_WINDOWS:
+                subprocess.Popen(f'cmd.exe /k ""{target_path}""', cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            elif ext == ".sh" and vp.IS_LINUX:
+                vp.launch_in_terminal(f"bash {shlex.quote(target_path)}", work_dir)
             else:
-                os.startfile(target_path)
+                vp.open_path(target_path)
 
             prefix = (" ".join(repair_notes) + " ") if repair_notes else ""
-            return f"{prefix}Launched {file_label} ({target_path}) in a new Command Prompt window."
+            return f"{prefix}Launched {file_label} ({target_path}) in a new terminal window."
         except Exception as e:
             return f"Failed to run {file_label}: {e}"
 

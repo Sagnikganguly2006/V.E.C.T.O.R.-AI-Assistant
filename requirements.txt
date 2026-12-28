@@ -5,12 +5,13 @@ pyautogui
 pyperclip
 psutil
 screen-brightness-control
-AppOpener
+AppOpener; sys_platform == "win32"
 Pillow
 playwright
 groq
 requests
-tavily-pythonPyLTSpice
+tavily-python
 matplotlib
 numpy
 PyLTSpice
+yfinance

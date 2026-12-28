@@ -1,3 +1,4 @@
+import vector_platform as vp
 import glob
 import heapq
 import html
@@ -146,35 +147,10 @@ class VectorPCB:
         return (0,)
 
     def _find_kicad_tool(self, exe_name: str) -> str:
-        patterns = [
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "KiCad", "*", "bin", exe_name),
-            os.path.join(r"C:\Program Files\KiCad", "*", "bin", exe_name),
-            os.path.join(r"C:\Program Files (x86)\KiCad", "*", "bin", exe_name),
-        ]
-        found = []
-        for pat in patterns:
-            found.extend(glob.glob(pat))
-        found = [p for p in found if os.path.isfile(p)]
-        if not found:
-            return ""
-        found.sort(key=self._version_sort_key, reverse=True)
-        return found[0]
+        return vp.find_kicad_tool(exe_name) or ""
 
     def _find_viewer_browser(self) -> str:
-        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        candidates = [
-            os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
-            os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
-        ]
-        for path in candidates:
-            if path and os.path.isfile(path):
-                return path
-        return ""
+        return vp.find_app_browser() or ""
 
     def _open_preview_cleanly(self, preview_path: str, wide: bool = False) -> None:
         if not preview_path or not os.path.isfile(preview_path):
@@ -191,10 +167,10 @@ class VectorPCB:
                     stderr=subprocess.DEVNULL,
                 )
             else:
-                os.startfile(preview_path)
+                vp.open_path(preview_path)
         except Exception:
             try:
-                os.startfile(preview_path)
+                vp.open_path(preview_path)
             except Exception:
                 pass
 
@@ -202,13 +178,13 @@ class VectorPCB:
         if not folder_path or not os.path.isdir(folder_path):
             return
         try:
-            os.startfile(folder_path)
+            vp.open_path(folder_path)
         except Exception:
             pass
 
     def _run_cli(self, args: list, cwd: str = None, timeout: int = 90):
         if not self.kicad_cli:
-            return -1, "", "kicad-cli.exe not found."
+            return -1, "", "kicad-cli not found."
         try:
             res = subprocess.run(
                 [self.kicad_cli] + args,
@@ -1292,7 +1268,7 @@ class VectorPCB:
 
     def _fill_zones_with_kicad(self, pcb_path: str):
         if not self.kicad_python:
-            return False, 0, "KiCad bundled python.exe not found (open PCB in KiCad and press B to fill zones)."
+            return False, 0, "Python with pcbnew not found (open PCB in KiCad and press B to fill zones)."
 
         fill_script = (
             "import sys, pcbnew\n"
@@ -2246,7 +2222,7 @@ class VectorPCB:
                     if self.kicad_gui:
                         subprocess.Popen([self.kicad_gui, found], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     else:
-                        os.startfile(found)
+                        vp.open_path(found)
                     return f"Opened '{found}' in KiCad."
                 except Exception as e:
                     return f"Could not open '{found}': {e}"
@@ -2257,7 +2233,7 @@ if __name__ == "__main__":
     pcb = VectorPCB()
     print("Detected KiCad CLI:", pcb.kicad_cli or "NOT FOUND")
     print("Detected KiCad Python:", pcb.kicad_python or "NOT FOUND")
-    print("Detected Preview Viewer:", pcb.viewer_browser or "Windows Default")
+    print("Detected Preview Viewer:", pcb.viewer_browser or "System Default")
     print("KiCad Version:", pcb.get_version())
 
     # Hardware-hardened Quad_FC_Shield:

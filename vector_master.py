@@ -1,3 +1,6 @@
+import signal
+import sys
+import vector_platform as vp
 import asyncio
 import atexit
 import ctypes
@@ -52,7 +55,7 @@ def print_claude_banner():
           {CLR_RESET}
     """
     print(banner)
-    print(f"  {CLR_MUTED}v1.0-live  │  Platform: Windows OS  │  Architect: Sagnik Ganguly{CLR_RESET}")
+    print(f"  {CLR_MUTED}v1.0-live  │  Platform: {'Windows OS' if vp.IS_WINDOWS else 'Linux OS'}  │  Architect: Sagnik Ganguly{CLR_RESET}")
     print(f"  {CLR_MUTED}─────────────────────────────────────────────────────────────────────────{CLR_RESET}\n")
 
 
@@ -182,6 +185,14 @@ class VectorLiveSystem:
 
     def _register_exit_hooks(self):
         atexit.register(self.cleanup_resources)
+        if not vp.IS_WINDOWS:
+            for sig in (signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
+                if sig is not None:
+                    try:
+                        signal.signal(sig, lambda *_: (self.cleanup_resources(), sys.exit(0)))
+                    except Exception:
+                        pass
+            return
         try:
             HandlerRoutine = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
 
@@ -260,6 +271,10 @@ class VectorLiveSystem:
                     loop.call_soon_threadsafe(status_queue.put_nowait, msg)
                 except Exception:
                     pass
+
+        if not vp.IS_WINDOWS:
+            _notify("LINUX_STANDBY")
+            return "linux_enter"
 
         ps_script = (
             "try { "
@@ -374,6 +389,10 @@ class VectorLiveSystem:
                             end="",
                             flush=True,
                         )
+                elif msg == "LINUX_STANDBY":
+                    print(
+                        f"\r\033[K  {CLR_MUTED}💤 STANDBY MODE │ Press {CLR_GREEN}Enter{CLR_MUTED} to wake...{CLR_RESET}"
+                    )
                 elif isinstance(msg, str) and msg.startswith("ERR:"):
                     print(
                         f"\r\033[K  {CLR_MUTED}ℹ Offline Windows Speech unavailable ({msg[4:]}); press Enter to wake.{CLR_RESET}"
@@ -589,13 +608,13 @@ class VectorLiveSystem:
             {"name": "execute_automation_sequence", "description": "Executes a multi-step UI/OS automation sequence inside any application.", "parameters": {"type": "OBJECT", "properties": {"target_window": {"type": "STRING"}, "steps": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"type": {"type": "STRING"}, "target": {"type": "STRING"}, "app_name": {"type": "STRING"}, "target_path": {"type": "STRING"}, "editor": {"type": "STRING"}, "element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "window_title": {"type": "STRING"}, "x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}, "text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "keys": {"type": "STRING"}, "key": {"type": "STRING"}, "clicks": {"type": "INTEGER"}, "seconds": {"type": "NUMBER"}, "command": {"type": "STRING"}}}}}, "required": ["steps"]}},
             {"name": "start_background_job", "description": "Runs a PowerShell/Python command or automation sequence asynchronously in the background and alerts upon completion. For waiting in PowerShell, use 'Start-Sleep -Seconds N' (never 'timeout').", "parameters": {"type": "OBJECT", "properties": {"label": {"type": "STRING"}, "shell_command": {"type": "STRING"}, "target_window": {"type": "STRING"}, "steps": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"type": {"type": "STRING"}, "element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "keys": {"type": "STRING"}, "key": {"type": "STRING"}, "seconds": {"type": "NUMBER"}, "command": {"type": "STRING"}}}}}, "required": ["label"]}},
             {"name": "check_background_jobs", "description": "Checks the status and results of all running and completed background jobs.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "open_in_editor", "description": "Opens any folder or file in its native Windows app ('default'), 'notepad', or 'vscode'. Pass just the filename (e.g. 'Sustainable_Development.pptx') or real path.", "parameters": {"type": "OBJECT", "properties": {"target_path": {"type": "STRING"}, "editor": {"type": "STRING"}}, "required": ["target_path"]}},
+            {"name": "open_in_editor", "description": "Opens any folder or file in its default OS app ('default'), 'notepad', or 'vscode'. Pass just the filename (e.g. 'Sustainable_Development.pptx') or real path.", "parameters": {"type": "OBJECT", "properties": {"target_path": {"type": "STRING"}, "editor": {"type": "STRING"}}, "required": ["target_path"]}},
             {"name": "paste_code_into_active_window", "description": "Copies code/text to clipboard and pastes it into the target or active window.", "parameters": {"type": "OBJECT", "properties": {"code_text": {"type": "STRING"}, "target_window": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}}, "required": ["code_text"]}},
             {"name": "play_youtube", "description": "Play a youtube video.", "parameters": {"type": "OBJECT", "properties": {"topic": {"type": "STRING"}}, "required": ["topic"]}},
             {"name": "build_code", "description": "Write code scripts to a descriptively named file on the desktop.", "parameters": {"type": "OBJECT", "properties": {"language": {"type": "STRING"}, "file_extension": {"type": "STRING"}, "instruction": {"type": "STRING"}, "filename": {"type": "STRING"}}, "required": ["language", "file_extension", "instruction"]}},
-            {"name": "run_code", "description": "Runs the last generated script (or a specific Desktop code file) in a new Windows Command Prompt window and auto-fixes any runtime crash.", "parameters": {"type": "OBJECT", "properties": {"filename": {"type": "STRING"}}}},
+            {"name": "run_code", "description": "Runs the last generated script (or a specific Desktop code file) in a new terminal window and auto-fixes any runtime crash.", "parameters": {"type": "OBJECT", "properties": {"filename": {"type": "STRING"}}}},
             {"name": "plan_project", "description": "Creates a detailed step-by-step engineering workflow and project blueprint text file on the Desktop.", "parameters": {"type": "OBJECT", "properties": {"project_topic": {"type": "STRING"}}, "required": ["project_topic"]}},
-            {"name": "set_system_setting", "description": "Directly changes Windows OS system settings ('power_mode', 'wifi', 'bluetooth', 'theme', 'battery_saver', 'night_light').", "parameters": {"type": "OBJECT", "properties": {"setting": {"type": "STRING"}, "value": {"type": "STRING"}}, "required": ["setting", "value"]}},
+            {"name": "set_system_setting", "description": "Directly changes OS system settings ('power_mode', 'wifi', 'bluetooth', 'theme', 'battery_saver', 'night_light').", "parameters": {"type": "OBJECT", "properties": {"setting": {"type": "STRING"}, "value": {"type": "STRING"}}, "required": ["setting", "value"]}},
             {"name": "click_ui_element", "description": "Finds and clicks/expands any visible Windows button, dropdown, checkbox, or toggle by its exact text label.", "parameters": {"type": "OBJECT", "properties": {"element_name": {"type": "STRING"}, "select_option": {"type": "STRING"}, "window_title": {"type": "STRING"}}, "required": ["element_name"]}},
             {"name": "open_browser", "description": "Opens a new window of any web browser installed on this computer.", "parameters": {"type": "OBJECT", "properties": {"browser_name": {"type": "STRING"}, "url": {"type": "STRING"}}}},
             {"name": "list_installed_browsers", "description": "Lists all web browsers installed on this computer.", "parameters": {"type": "OBJECT", "properties": {}}},
@@ -605,7 +624,7 @@ class VectorLiveSystem:
             {"name": "close_window", "description": "Safely closes open windows while protecting V.E.C.T.O.R.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING"}, "close_all": {"type": "BOOLEAN"}}}},
             {"name": "open_app", "description": "Opens a desktop application.", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]}},
             {"name": "close_app", "description": "Closes a specific application by name (never closes V.E.C.T.O.R.).", "parameters": {"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]}},
-            {"name": "open_windows_setting", "description": "Opens a specific Windows Settings page directly.", "parameters": {"type": "OBJECT", "properties": {"setting_name": {"type": "STRING"}}, "required": ["setting_name"]}},
+            {"name": "open_windows_setting", "description": "Opens a specific System Settings page directly.", "parameters": {"type": "OBJECT", "properties": {"setting_name": {"type": "STRING"}}, "required": ["setting_name"]}},
             {"name": "adjust_volume", "description": "Adjusts system speaker volume ('up', 'down', or 'mute').", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING"}}, "required": ["action"]}},
             {"name": "set_brightness", "description": "Sets monitor screen brightness from 0 to 100.", "parameters": {"type": "OBJECT", "properties": {"level": {"type": "INTEGER"}}, "required": ["level"]}},
             {"name": "type_text", "description": "Types text on the keyboard into the active window.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}}, "required": ["text"]}},
@@ -614,12 +633,12 @@ class VectorLiveSystem:
             {"name": "click_mouse", "description": "Clicks the mouse at its current position ('left' or 'right').", "parameters": {"type": "OBJECT", "properties": {"button": {"type": "STRING"}}, "required": ["button"]}},
             {"name": "click_at", "description": "Moves the mouse to exact screen pixel coordinates (x, y) and clicks.", "parameters": {"type": "OBJECT", "properties": {"x": {"type": "INTEGER"}, "y": {"type": "INTEGER"}, "button": {"type": "STRING"}, "double": {"type": "BOOLEAN"}}, "required": ["x", "y"]}},
             {"name": "scroll_screen", "description": "Scrolls the active window up or down.", "parameters": {"type": "OBJECT", "properties": {"clicks": {"type": "INTEGER"}}, "required": ["clicks"]}},
-            {"name": "read_clipboard", "description": "Reads the current text copied in the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "write_clipboard", "description": "Copies text into the Windows clipboard.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}}, "required": ["text"]}},
+            {"name": "read_clipboard", "description": "Reads the current text copied in the system clipboard.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "write_clipboard", "description": "Copies text into the system clipboard.", "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}}, "required": ["text"]}},
             {"name": "sleep_vector", "description": "Puts V.E.C.T.O.R. into offline 'Hey Vector' wake-word standby mode.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "shutdown_vector", "description": "Completely shuts down and exits V.E.C.T.O.R.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "shutdown_pc", "description": "Shuts down the physical Windows PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
-            {"name": "restart_pc", "description": "Restarts the physical Windows PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "shutdown_pc", "description": "Shuts down the physical PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
+            {"name": "restart_pc", "description": "Restarts the physical PC. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "check_system_health", "description": "Checks CPU, RAM, battery, and disk space.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "optimize_system_performance", "description": "Clears temp files and checks performance score. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {}}},
             {"name": "hunt_and_terminate_process", "description": "Finds and kills a background process. Ask for verbal confirmation first.", "parameters": {"type": "OBJECT", "properties": {"process_name": {"type": "STRING"}}, "required": ["process_name"]}},

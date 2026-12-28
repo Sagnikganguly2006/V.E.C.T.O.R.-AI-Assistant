@@ -1,7 +1,11 @@
+import vector_platform as vp
 import io
 import os
 import re
-import pyautogui
+try:
+    import pyautogui
+except Exception:
+    pyautogui = None
 from PIL import Image
 from dotenv import load_dotenv
 from google import genai
@@ -70,10 +74,12 @@ class VectorVision:
             raw_img = pyautogui.screenshot()
             width, height = raw_img.size
         except Exception as e:
+            if vp.IS_LINUX and vp.os.environ.get("XDG_SESSION_TYPE") == "wayland":
+                return f"Failed to capture screenshot on Wayland ({e}). Switch login to GNOME on Xorg for screen vision."
             return f"Failed to capture screenshot: {e}"
 
         prompt = (
-            f"User question about the current Windows screen (resolution {width}x{height}): {clean_q}\n\n"
+            f"User question about the current desktop screen (resolution {width}x{height}): {clean_q}\n\n"
             "Instructions:\n"
             "- Answer clearly and concisely.\n"
             "- If the user asks to find or click any button, icon, input box, or UI element, "

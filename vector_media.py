@@ -1,3 +1,4 @@
+import vector_platform as vp
 import os
 import re
 import json
@@ -42,7 +43,7 @@ class VectorWeb:
     def _fallback_default_browser_exe(self) -> str | None:
         """Reads the Windows default HTTP browser .exe path if controls_module is not passed."""
         if winreg is None:
-            return None
+            return vp.find_browser()
         try:
             key_path = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:

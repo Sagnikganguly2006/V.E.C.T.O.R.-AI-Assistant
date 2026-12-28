@@ -6,19 +6,28 @@ import time
 import json
 import uuid
 import ctypes
-from ctypes import wintypes
+import shutil
+import vector_platform as vp
+wintypes = ctypes.wintypes if vp.IS_WINDOWS else None
 import threading
 import urllib.request
 import urllib.parse
 import psutil
-import pyautogui
+try:
+    import pyautogui
+except Exception:
+    pyautogui = None
 import pyperclip
 import subprocess
 import screen_brightness_control as sbc
 from PIL import Image
 from google import genai
 from google.genai import types
-from AppOpener import open as open_app_native, close as close_app_native
+try:
+    from AppOpener import open as open_app_native, close as close_app_native
+except ImportError:
+    open_app_native = None
+    close_app_native = None
 
 try:
     import winreg
@@ -51,19 +60,22 @@ class RECT(ctypes.Structure):
     ]
 
 
+_DWORD = wintypes.DWORD if wintypes is not None else ctypes.c_uint32
+
+
 class MONITORINFO(ctypes.Structure):
     _fields_ = [
-        ("cbSize", wintypes.DWORD),
+        ("cbSize", _DWORD),
         ("rcMonitor", RECT),
         ("rcWork", RECT),
-        ("dwFlags", wintypes.DWORD),
+        ("dwFlags", _DWORD),
     ]
 
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.windll.user32 if vp.IS_WINDOWS else None
+kernel32 = ctypes.windll.kernel32 if vp.IS_WINDOWS else None
 try:
-    dwmapi = ctypes.windll.dwmapi
+    dwmapi = ctypes.windll.dwmapi if vp.IS_WINDOWS else None
 except Exception:
     dwmapi = None
 
@@ -113,6 +125,10 @@ class VectorHands:
     def optimize_system_performance(self):
         if self.senses:
             self.senses.speak("Initiating deep system optimization...")
+        if vp.IS_LINUX:
+            mem = psutil.virtual_memory()
+            disk = psutil.disk_usage("/")
+            return f"System check complete on Linux. RAM used: {mem.percent}% ({mem.available // (1024**2)} MB free). Disk used: {disk.percent}%."
         try:
             subprocess.run(
                 ["powershell", "-Command", "Remove-Item -Path $env:TEMP\\* -Recurse -Force -ErrorAction SilentlyContinue"],
@@ -134,6 +150,18 @@ class VectorHands:
             return f"Safety block: {clean_name} is a protected host/system process and cannot be terminated."
         if self.senses:
             self.senses.speak(f"Hunting for background process: {clean_name}...")
+        if vp.IS_LINUX:
+            linux_protected = {"systemd", "gnome-shell", "xorg", "xwayland", "bash", "python3", "gnome-terminal-server", "pipewire", "wireplumber"}
+            if clean_name.lower() in linux_protected:
+                return f"Safety block: {clean_name} is a protected system process."
+            killed = 0
+            for proc in psutil.process_iter(["pid", "name"]):
+                if (proc.info.get("name") or "").lower() == clean_name.lower() and proc.pid != os.getpid():
+                    try:
+                        proc.terminate(); killed += 1
+                    except Exception:
+                        pass
+            return f"Target neutralized. Terminated {killed} instance(s) of {clean_name}." if killed else f"Target {clean_name} was not found running."
         try:
             result = subprocess.run(
                 ["powershell", "-Command", f"Stop-Process -Name '{clean_name}' -Force"],
@@ -150,8 +178,9 @@ class VectorHands:
         if self.senses:
             self.senses.speak("Initiating full hardware shutdown. See you later, Boss.")
         try:
-            subprocess.run(["shutdown", "/s", "/t", "5"], capture_output=True)
-            return "Windows PC shutdown initiated."
+            cmd = ["shutdown", "/s", "/t", "5"] if vp.IS_WINDOWS else ["systemctl", "poweroff"]
+            subprocess.run(cmd, capture_output=True)
+            return "PC shutdown initiated."
         except Exception as e:
             return f"Failed to shut down the PC: {e}"
 
@@ -159,8 +188,9 @@ class VectorHands:
         if self.senses:
             self.senses.speak("Initiating full hardware restart. I will be offline momentarily.")
         try:
-            subprocess.run(["shutdown", "/r", "/t", "5"], capture_output=True)
-            return "Windows PC restart initiated."
+            cmd = ["shutdown", "/r", "/t", "5"] if vp.IS_WINDOWS else ["systemctl", "reboot"]
+            subprocess.run(cmd, capture_output=True)
+            return "PC restart initiated."
         except Exception as e:
             return f"Failed to restart the PC: {e}"
 
@@ -173,8 +203,9 @@ class VectorControls:
         self.senses = senses_module
         self.desktop_path = os.path.join(os.path.expanduser("~"), "Desktop")
         os.makedirs(self.desktop_path, exist_ok=True)
-        pyautogui.FAILSAFE = True
-        pyautogui.PAUSE = 0.05
+        if pyautogui is not None:
+            pyautogui.FAILSAFE = True
+            pyautogui.PAUSE = 0.05
         self._last_window_list = []
         self._last_disambiguated_list = []
         self._protected_pids, self._protected_hwnds = self._get_self_identifiers()
@@ -201,6 +232,8 @@ class VectorControls:
 
     # --- Command & Path Utilities ---
     def _run_ps(self, script, cwd=None):
+        if not vp.IS_WINDOWS:
+            return -1, "", "PowerShell is unavailable on Linux."
         res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
             cwd=cwd or self.desktop_path,
@@ -254,6 +287,11 @@ class VectorControls:
             return any(j.get("status") == "running" for j in self._background_jobs.values())
 
     def send_windows_notification(self, title, message):
+        if vp.IS_LINUX:
+            ns = shutil.which("notify-send")
+            if ns:
+                subprocess.Popen([ns, title or "V.E.C.T.O.R.", message or "Task completed."], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
         safe_title = (title or "V.E.C.T.O.R.").replace("'", "''")
         safe_msg = (message or "Task completed.").replace("'", "''")
         ps_notify = f"""
@@ -287,14 +325,14 @@ class VectorControls:
         def worker():
             try:
                 if shell_command and shell_command.strip():
-                    prepared_cmd = self._prepare_venv_command(shell_command)
-                    proc = subprocess.run(
-                        ["powershell", "-NoProfile", "-Command", prepared_cmd],
-                        cwd=self.desktop_path,
-                        capture_output=True,
-                        text=True,
-                        timeout=300,
-                    )
+                    if vp.IS_WINDOWS:
+                        prepared_cmd = self._prepare_venv_command(shell_command)
+                        run_cmd, run_env = ["powershell", "-NoProfile", "-Command", prepared_cmd], None
+                    else:
+                        run_env = os.environ.copy()
+                        run_env["PATH"] = os.path.dirname(sys.executable) + ":" + run_env.get("PATH", "")
+                        run_cmd = ["bash", "-lc", shell_command]
+                    proc = subprocess.run(run_cmd, cwd=self.desktop_path, env=run_env, capture_output=True, text=True, timeout=300)
                     combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
                     output = combined if combined else f"Completed in {self.desktop_path} (exit code {proc.returncode})."
                     if len(output) > 400:
@@ -1178,6 +1216,8 @@ class VectorControls:
 
     # --- Universal UI Tree Inspector & Multi-Step Action Runner ---
     def inspect_window_ui(self, window_title="", max_items=60):
+        if not vp.IS_WINDOWS:
+            return "Windows UI Automation inspection is not available on Linux."
         if window_title and window_title.strip():
             self.manage_window("focus", target=window_title.strip())
             time.sleep(0.25)
@@ -1320,14 +1360,14 @@ class VectorControls:
                     time.sleep(sec)
                     res = f"Waited {sec}s."
                 elif stype == "shell":
-                    prepared_cmd = self._prepare_venv_command(step.get("command", ""))
-                    proc = subprocess.run(
-                        ["powershell", "-NoProfile", "-Command", prepared_cmd],
-                        cwd=self.desktop_path,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
+                    raw_step_cmd = step.get("command", "")
+                    if vp.IS_WINDOWS:
+                        run_cmd, run_env = ["powershell", "-NoProfile", "-Command", self._prepare_venv_command(raw_step_cmd)], None
+                    else:
+                        run_env = os.environ.copy()
+                        run_env["PATH"] = os.path.dirname(sys.executable) + ":" + run_env.get("PATH", "")
+                        run_cmd = ["bash", "-lc", raw_step_cmd]
+                    proc = subprocess.run(run_cmd, cwd=self.desktop_path, env=run_env, capture_output=True, text=True, timeout=60)
                     res = (proc.stdout or proc.stderr or "Command executed.").strip()[:300]
                 else:
                     res = f"Skipped unknown step type '{stype}'."
@@ -1341,6 +1381,8 @@ class VectorControls:
 
     # --- Universal File & Editor Launcher ---
     def _find_vscode_exe(self):
+        if vp.IS_LINUX:
+            return vp.get_vscode_cmd() or "code"
         candidates = [
             os.path.join(os.environ.get("LocalAppData", ""), r"Programs\Microsoft VS Code\Code.exe"),
             os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Microsoft VS Code\Code.exe"),
@@ -1374,7 +1416,7 @@ class VectorControls:
                 direct_candidates.append(os.path.join(r, raw))
         else:
             # Handle guessed paths with a wrong Windows username (e.g. C:\Users\admin\Desktop\file.pptx)
-            base_only = os.path.basename(raw)
+            base_only = os.path.basename(raw.replace("\\", "/"))
             if base_only:
                 for r in (self.desktop_path, os.path.join(home, "Documents"), os.path.join(home, "Downloads"), os.getcwd(), home):
                     direct_candidates.append(os.path.join(r, base_only))
@@ -1433,24 +1475,28 @@ class VectorControls:
         try:
             if ed in {"notepad", "text", "txt"}:
                 if os.path.isdir(resolved):
-                    os.startfile(resolved)
-                    return f"Opened folder '{resolved}' in File Explorer."
-                subprocess.Popen(["notepad.exe", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return f"Opened '{resolved}' in Notepad."
+                    vp.open_path(resolved)
+                    return f"Opened folder '{resolved}'."
+                if vp.IS_WINDOWS:
+                    subprocess.Popen(["notepad.exe", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    ed_bin = shutil.which("gnome-text-editor") or shutil.which("gedit")
+                    subprocess.Popen([ed_bin, resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if ed_bin else vp.open_path(resolved)
+                return f"Opened '{resolved}' in text editor."
 
             if ed in {"vscode", "vs code", "visual studio code", "code"} and ext not in native_office_exts:
                 code_exe = self._find_vscode_exe()
                 subprocess.Popen(
                     [code_exe, resolved],
-                    shell=(code_exe == "code"),
+                    shell=(vp.IS_WINDOWS and code_exe == "code"),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
                 return f"Opened '{resolved}' in Visual Studio Code."
 
             if os.path.exists(resolved):
-                os.startfile(resolved)
-                return f"Opened '{resolved}' in its native Windows application."
+                vp.open_path(resolved)
+                return f"Opened '{resolved}' in its default application."
             return f"File or folder not found: '{resolved}'."
         except Exception as e:
             return f"Failed to open '{resolved}': {e}"
@@ -1496,6 +1542,13 @@ class VectorControls:
             return f"Unknown power mode '{mode}'. Use 'Best power efficiency', 'Balanced', or 'Best performance'."
 
         guid, label = chosen
+        if vp.IS_LINUX:
+            prof = "power-saver" if "efficiency" in label.lower() else ("performance" if "performance" in label.lower() else "balanced")
+            pp = shutil.which("powerprofilesctl")
+            if not pp:
+                return "powerprofilesctl is not installed on this Linux system."
+            r = subprocess.run([pp, "set", prof], capture_output=True, text=True)
+            return f"Set Linux power profile to '{prof}'." if r.returncode == 0 else f"Could not set power profile: {r.stderr.strip()}"
         if self.senses:
             self.senses.speak(f"Setting Windows power mode to {label}...")
 
@@ -1521,6 +1574,24 @@ class VectorControls:
 
         if "power" in s or "performance" in s or "efficiency" in s:
             return self.set_power_mode(v or s)
+        if vp.IS_LINUX:
+            enable = v in {"on", "enable", "enabled", "true", "1", "connect"}
+            if "wifi" in s or "wi-fi" in s:
+                r = subprocess.run(["nmcli", "radio", "wifi", "on" if enable else "off"], capture_output=True, text=True)
+                return f"Wi-Fi turned {'ON' if enable else 'OFF'}." if r.returncode == 0 else f"Wi-Fi toggle failed: {r.stderr.strip()}"
+            if "bluetooth" in s:
+                r = subprocess.run(["bluetoothctl", "power", "on" if enable else "off"], capture_output=True, text=True)
+                return f"Bluetooth turned {'ON' if enable else 'OFF'}." if r.returncode == 0 else f"Bluetooth toggle failed: {r.stderr.strip()}"
+            if "dark" in s or "theme" in s or "light" in s:
+                dark = ("dark" in v) or (s == "dark_mode" and enable)
+                subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark" if dark else "default"], capture_output=True)
+                return f"Switched GNOME theme to {'Dark' if dark else 'Light'} mode."
+            if "night_light" in s:
+                subprocess.run(["gsettings", "set", "org.gnome.settings-daemon.plugins.color", "night-light-enabled", "true" if enable else "false"], capture_output=True)
+                return f"Night Light turned {'ON' if enable else 'OFF'}."
+            if "battery_saver" in s or "energy_saver" in s:
+                return self.set_power_mode("efficiency" if enable else "balanced")
+            return f"Unsupported Linux system setting '{setting}'."
 
         if "wifi" in s or "wi-fi" in s:
             enable = v in {"on", "enable", "enabled", "true", "1", "connect"}
@@ -1576,6 +1647,8 @@ class VectorControls:
         return f"Unsupported direct system setting '{setting}'."
 
     def click_ui_element(self, element_name, select_option="", window_title="", silent_if_missing=False):
+        if not vp.IS_WINDOWS:
+            return "" if silent_if_missing else "Windows UI Automation clicking is not available on Linux."
         target_label = (element_name or "").strip()
         if not target_label:
             return "No UI element label provided."
@@ -1740,6 +1813,23 @@ class VectorControls:
 
             browsers[key] = {"name": clean_disp, "exe": exe_path, "aliases": aliases}
 
+        if vp.IS_LINUX:
+            for disp, bin_name, als in [
+                ("Google Chrome", "google-chrome", ["chrome"]),
+                ("Google Chrome", "google-chrome-stable", ["chrome"]),
+                ("Chromium", "chromium", ["chrome", "chromium"]),
+                ("Chromium", "chromium-browser", ["chrome", "chromium"]),
+                ("Mozilla Firefox", "firefox", ["firefox"]),
+                ("Brave", "brave-browser", ["brave"]),
+                ("Microsoft Edge", "microsoft-edge", ["edge", "msedge"]),
+                ("Vivaldi", "vivaldi", ["vivaldi"]),
+                ("LibreWolf", "librewolf", ["librewolf"]),
+            ]:
+                found = shutil.which(bin_name)
+                if found:
+                    register_browser(disp, found, als)
+            return list(browsers.values())
+
         if winreg is not None:
             reg_targets = [
                 (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Clients\StartMenuInternet", winreg.KEY_READ | winreg.KEY_WOW64_64KEY),
@@ -1817,6 +1907,17 @@ class VectorControls:
         return list(browsers.values())
 
     def _get_default_browser(self, installed_browsers):
+        if vp.IS_LINUX:
+            if not installed_browsers:
+                return None
+            try:
+                out = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True, text=True).stdout.strip().lower()
+                for b in installed_browsers:
+                    if any(a in out for a in b["aliases"]):
+                        return b
+            except Exception:
+                pass
+            return installed_browsers[0]
         if not installed_browsers:
             return None
         if winreg is not None:
@@ -1934,6 +2035,8 @@ class VectorControls:
             return False
 
     def _scan_windows(self):
+        if not vp.IS_WINDOWS:
+            return []
         self._protected_pids, self._protected_hwnds = self._get_self_identifiers()
         ignored_titles = {"program manager", "windows input experience", "microsoft text input application"}
         other_windows = []
@@ -2321,6 +2424,13 @@ class VectorControls:
         return f"Successfully closed {len(closed_titles)} window(s) (V.E.C.T.O.R. spared): {', '.join(closed_titles)}."
 
     def open_windows_setting(self, setting_name):
+        if vp.IS_LINUX:
+            q = (setting_name or "").lower()
+            panels = {"sound": "sound", "audio": "sound", "mic": "sound", "bluetooth": "bluetooth", "wifi": "wifi", "wi-fi": "wifi", "network": "network", "display": "display", "screen": "display", "battery": "power", "power": "power", "privacy": "privacy", "apps": "applications", "notif": "notifications", "wallpaper": "background", "keyboard": "keyboard", "mouse": "mouse"}
+            panel = next((v for k, v in panels.items() if k in q), "")
+            cmd = ["gnome-control-center", panel] if panel else ["gnome-control-center"]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return f"Opened GNOME Settings ({panel or 'main'})."
         query = setting_name.lower().strip()
         settings_map = {
             "microphone": "ms-settings:privacy-microphone",
@@ -2369,6 +2479,18 @@ class VectorControls:
             return f"Failed to open setting {setting_name}: {e}"
 
     def adjust_volume(self, action):
+        if vp.IS_LINUX:
+            wp = shutil.which("wpctl")
+            if wp:
+                if action == "up":
+                    subprocess.run([wp, "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "10%+"], capture_output=True)
+                    return "Increased system volume."
+                if action == "down":
+                    subprocess.run([wp, "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"], capture_output=True)
+                    return "Decreased system volume."
+                if action == "mute":
+                    subprocess.run([wp, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True)
+                    return "Toggled system mute."
         if action == "up":
             for _ in range(5):
                 pyautogui.press("volumeup")
@@ -2383,6 +2505,10 @@ class VectorControls:
         return "Invalid volume action."
 
     def set_brightness(self, level):
+        if vp.IS_LINUX and shutil.which("brightnessctl"):
+            r = subprocess.run(["brightnessctl", "set", f"{max(1, min(100, int(level)))}%"], capture_output=True, text=True)
+            if r.returncode == 0:
+                return f"Set screen brightness to {level} percent."
         try:
             sbc.set_brightness(int(level))
             return f"Set screen brightness to {level} percent."
@@ -2414,12 +2540,12 @@ class VectorControls:
             if m and m.group(1).strip().lower() not in {"", "vscode", "vs code", "visual studio code"}:
                 return self.open_in_editor(m.group(1).strip(), editor="vscode")
             code_exe = self._find_vscode_exe()
-            subprocess.Popen([code_exe], shell=(code_exe == "code"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([code_exe], shell=(vp.IS_WINDOWS and code_exe == "code"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return "Successfully opened Visual Studio Code."
 
         if "file explorer" in raw_lower or "windows explorer" in raw_lower:
             try:
-                subprocess.Popen(["explorer.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["explorer.exe"] if vp.IS_WINDOWS else ["nautilus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return "Successfully opened File Explorer."
             except Exception as e:
                 return f"Failed to open File Explorer: {e}"
@@ -2437,6 +2563,21 @@ class VectorControls:
         clean_name = raw_lower.replace("window", "").strip()
         if self.senses:
             self.senses.speak(f"Initializing launch sequence for {clean_name}...")
+        if vp.IS_LINUX or open_app_native is None:
+            linux_apps = {"files": "nautilus", "file manager": "nautilus", "terminal": "gnome-terminal", "calculator": "gnome-calculator", "text editor": "gnome-text-editor", "notepad": "gnome-text-editor", "kicad": "kicad", "libreoffice": "libreoffice", "writer": "libreoffice --writer", "calc": "libreoffice --calc", "impress": "libreoffice --impress"}
+            if "ltspice" in clean_name:
+                lt = vp.find_ltspice()
+                if lt:
+                    cmd, env = vp.build_ltspice_command(lt, [])
+                    subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    return "Launched LTspice via Wine."
+            mapped = linux_apps.get(clean_name, clean_name)
+            parts = mapped.split()
+            exe = shutil.which(parts[0])
+            if exe:
+                subprocess.Popen([exe, *parts[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return f"Successfully opened {clean_name}."
+            return f"Could not find Linux application '{app_name}'."
         try:
             open_app_native(clean_name, match_closest=True, output=False)
             return f"Successfully opened {clean_name}."
@@ -2481,6 +2622,16 @@ class VectorControls:
 
         if self.senses:
             self.senses.speak(f"Closing {clean_name}...")
+        if vp.IS_LINUX or close_app_native is None:
+            killed = 0
+            for proc in psutil.process_iter(["pid", "name"]):
+                pname = (proc.info.get("name") or "").lower()
+                if mapped_name in pname and proc.pid != os.getpid() and pname not in {"python", "python3", "bash", "gnome-shell", "gnome-terminal-server"}:
+                    try:
+                        proc.terminate(); killed += 1
+                    except Exception:
+                        pass
+            return f"Closed {clean_name} ({killed} process(es))." if killed else f"No running Linux process matched {app_name}."
         try:
             close_app_native(mapped_name, match_closest=True, output=False)
             return f"Sent close signal to {clean_name}."

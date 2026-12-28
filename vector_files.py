@@ -1,3 +1,4 @@
+import vector_platform as vp
 import os
 import shutil
 import subprocess
@@ -15,8 +16,9 @@ class VectorFiles:
             "documents": (self.home / "Documents").resolve(),
             "downloads": (self.home / "Downloads").resolve(),
             "project": Path.cwd().resolve(),
-            "d_drive": Path("D:/").resolve()
         }
+        if vp.IS_WINDOWS:
+            self.locations["d_drive"] = Path("D:/").resolve()
         
         # Safe zones are automatically generated from the locations above
         self.safe_zones = list(self.locations.values())
@@ -83,11 +85,12 @@ class VectorFiles:
                 
             elif action == "delete":
                 if not target.exists(): return "File or Folder does not exist."
-                ps_script = f"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{target}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
-                subprocess.run(["powershell", "-Command", ps_script], capture_output=True)
+                ok, msg = vp.move_to_trash(str(target))
+                if not ok:
+                    return f"File operation failed: {msg}"
                 
                 if self.senses: self.senses.speak(f"Item neutralized. {target.name} has been moved to the recycle bin.")
-                return f"Successfully moved {target.name} to the Recycle Bin."
+                return msg
                 
             else:
                 return "Invalid file action."

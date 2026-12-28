@@ -1,3 +1,4 @@
+import vector_platform as vp
 import os
 import re
 import subprocess
@@ -66,32 +67,10 @@ class VectorSpice:
         )
 
     def _find_ltspice(self) -> str:
-        candidates = [
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Programs\ADI\LTspice\LTspice.exe"),
-            r"C:\Program Files\ADI\LTspice\LTspice.exe",
-            r"C:\Program Files\LTC\LTspiceXVII\XVIIx64.exe",
-            r"C:\Program Files (x86)\LTC\LTspiceIV\scad3.exe",
-        ]
-        for path in candidates:
-            if path and os.path.isfile(path):
-                return path
-        return ""
+        return vp.find_ltspice() or ""
 
     def _find_viewer_browser(self) -> str:
-        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        candidates = [
-            os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
-            os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
-            os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
-        ]
-        for path in candidates:
-            if path and os.path.isfile(path):
-                return path
-        return ""
+        return vp.find_app_browser() or ""
 
     def _open_plot_cleanly(self, plot_path: str) -> None:
         if not plot_path or not os.path.isfile(plot_path):
@@ -105,10 +84,10 @@ class VectorSpice:
                     stderr=subprocess.DEVNULL,
                 )
             else:
-                os.startfile(plot_path)
+                vp.open_path(plot_path)
         except Exception:
             try:
-                os.startfile(plot_path)
+                vp.open_path(plot_path)
             except Exception:
                 pass
 
@@ -381,7 +360,7 @@ class VectorSpice:
         open_in_ltspice: bool = False,
     ) -> str:
         if not self.ltspice_exe:
-            return "LTspice.exe was not found. Install LTspice first via: winget install -e --id AnalogDevices.LTspice"
+            return "LTspice.exe was not found. Install LTspice in Wine (~/.ltspice) on Linux or via winget on Windows."
         if RawRead is None:
             return "PyLTSpice is not installed. Run: pip install PyLTSpice matplotlib numpy"
 
@@ -422,9 +401,12 @@ class VectorSpice:
                 self.senses.speak(f"Running LTspice batch engine (attempt {attempt}/{max_attempts})...")
 
             try:
+                cir_arg = os.path.basename(cir_path) if vp.IS_LINUX else cir_path
+                cmd, env = vp.build_ltspice_command(self.ltspice_exe, ["-b", cir_arg])
                 subprocess.run(
-                    [self.ltspice_exe, "-b", cir_path],
+                    cmd,
                     cwd=run_dir,
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=60,
@@ -471,7 +453,9 @@ class VectorSpice:
             self._open_plot_cleanly(parsed["plot_path"])
         if open_in_ltspice:
             try:
-                subprocess.Popen([self.ltspice_exe, cir_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cir_arg = os.path.basename(cir_path) if vp.IS_LINUX else cir_path
+                cmd, env = vp.build_ltspice_command(self.ltspice_exe, [cir_arg])
+                subprocess.Popen(cmd, cwd=run_dir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception:
                 pass
 

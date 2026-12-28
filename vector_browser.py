@@ -1,3 +1,4 @@
+import vector_platform as vp
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -22,7 +23,7 @@ except ImportError:
 load_dotenv()
 
 VK_ESCAPE = 0x1B
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if vp.IS_WINDOWS else None
 
 
 def _load_model_list(env_key: str, default_csv: str) -> list:
@@ -177,6 +178,8 @@ class VectorBrowser:
         """Listens strictly for two-word stop phrases so background room speech never causes false stops."""
         self._stop_requested = False
         self._stop_voice_stop_listener()
+        if not vp.IS_WINDOWS:
+            return
         ps_script = (
             "try { "
             "Add-Type -AssemblyName System.Speech; "
@@ -235,7 +238,7 @@ class VectorBrowser:
         if self._stop_requested:
             return "Voice stop received: browser automation halted."
         try:
-            if user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+            if vp.is_escape_pressed():
                 return "Emergency stop: Escape key pressed."
         except Exception:
             pass
