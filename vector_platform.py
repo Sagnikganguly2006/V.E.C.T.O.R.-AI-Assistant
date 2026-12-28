@@ -275,3 +275,72 @@ def launch_in_terminal(shell_cmd: str, cwd: str) -> bool:
         cmd = [term, "-e", "bash", "-lc", wrapped]
     subprocess.Popen(cmd, cwd=cwd, start_new_session=True)
     return True
+
+
+def find_vosk_model_dir() -> str | None:
+    """Finds a local Vosk English model directory for offline Linux wake-word."""
+    env_dir = os.environ.get("VECTOR_VOSK_MODEL", "").strip()
+    candidates = [
+        env_dir,
+        str(Path.home() / ".cache" / "vector-vosk" / "vosk-model-small-en-us-0.15"),
+        str(Path.home() / ".local" / "share" / "vosk" / "model"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isdir(cand):
+            return cand
+    return None
+
+
+def wait_for_linux_wake_word(
+    sample_rate: int = 16000,
+    phrases: tuple[str, ...] = ("hey vector", "hello vector", "wake up vector", "okay vector", "vector"),
+    on_status=None,
+) -> str:
+    """Blocks until a wake phrase is heard via Vosk, or returns 'unavailable:...'."""
+    model_dir = find_vosk_model_dir()
+    if not model_dir:
+        return "unavailable:vosk model not found"
+    try:
+        import json as _json
+        import sounddevice as _sd
+        from vosk import KaldiRecognizer, Model, SetLogLevel
+    except Exception as exc:
+        return f"unavailable:{exc}"
+
+    try:
+        SetLogLevel(-1)
+        model = Model(model_dir)
+        grammar = _json.dumps([*phrases, "[unk]"])
+        rec = KaldiRecognizer(model, float(sample_rate), grammar)
+
+        def _emit(msg: str):
+            if callable(on_status):
+                try:
+                    on_status(msg)
+                except Exception:
+                    pass
+
+        with _sd.RawInputStream(
+            samplerate=sample_rate,
+            blocksize=4000,
+            dtype="int16",
+            channels=1,
+        ) as stream:
+            _emit("READY")
+            while True:
+                data, overflowed = stream.read(4000)
+                if overflowed:
+                    continue
+                raw = bytes(data)
+                if rec.AcceptWaveform(raw):
+                    text = (_json.loads(rec.Result()).get("text") or "").strip().lower()
+                    if any(p in text for p in phrases):
+                        _emit("WAKE")
+                        return "voice"
+                else:
+                    partial = (_json.loads(rec.PartialResult()).get("partial") or "").strip().lower()
+                    if any(p in partial for p in phrases):
+                        _emit("WAKE")
+                        return "voice"
+    except Exception as exc:
+        return f"unavailable:{exc}"

@@ -273,6 +273,9 @@ class VectorLiveSystem:
                     pass
 
         if not vp.IS_WINDOWS:
+            res = vp.wait_for_linux_wake_word(on_status=_notify)
+            if res == "voice":
+                return "voice"
             _notify("LINUX_STANDBY")
             return "linux_enter"
 
