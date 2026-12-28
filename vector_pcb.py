@@ -18,6 +18,37 @@ load_dotenv()
 GRID_MM = 2.54
 ROUTE_GRID_MM = 1.27
 
+# ==========================================================
+# ESP32 HARDWARE PIN SAFETY RULES (30-PIN & 38-PIN DEVKITS)
+# ==========================================================
+ESP32_30PIN_TO_GPIO = {
+    "1": "EN", "2": "36", "3": "39", "4": "34", "5": "35",
+    "6": "32", "7": "33", "8": "25", "9": "26", "10": "27",
+    "11": "14", "12": "12", "13": "13", "14": "GND", "15": "VIN",
+    "16": "3V3", "17": "GND", "18": "15", "19": "2", "20": "4",
+    "21": "16", "22": "17", "23": "5", "24": "18", "25": "19",
+    "26": "21", "27": "3", "28": "1", "29": "22", "30": "23",
+}
+
+ESP32_38PIN_TO_GPIO = {
+    "1": "3V3", "2": "EN", "3": "36", "4": "39", "5": "34",
+    "6": "35", "7": "32", "8": "33", "9": "25", "10": "26",
+    "11": "27", "12": "14", "13": "12", "14": "GND", "15": "13",
+    "16": "9", "17": "10", "18": "11", "19": "5V",
+    "20": "6", "21": "7", "22": "8", "23": "15", "24": "2",
+    "25": "0", "26": "4", "27": "16", "28": "17", "29": "5",
+    "30": "18", "31": "19", "32": "GND", "33": "21", "34": "3",
+    "35": "1", "36": "22", "37": "23", "38": "GND",
+}
+
+ESP32_SPI_FLASH_BUS = {"6", "7", "8", "9", "10", "11"}
+ESP32_INPUT_ONLY = {"34", "35", "36", "39"}
+ESP32_STRAPPING_HIGH_RISK = {"0", "2", "12"}
+ESP32_BOOT_GLITCH = {"1", "3", "5", "14", "15"}
+ESP32_UART0 = {"1", "3"}
+ESP32_ADC1 = {"32", "33", "34", "35", "36", "39"}
+ESP32_ADC2 = {"0", "2", "4", "12", "13", "14", "15", "25", "26", "27"}
+
 
 def _load_model_list(env_key: str, default_csv: str) -> list:
     raw = os.getenv(env_key, default_csv)
@@ -40,12 +71,21 @@ def _rot_pt(x: float, y: float, rot_deg: int):
     return round(x, 3), round(y, 3)
 
 
+def _seg_dist_to_pt(sx: float, sy: float, ex: float, ey: float, px: float, py: float) -> float:
+    dx, dy = ex - sx, ey - sy
+    if dx == 0.0 and dy == 0.0:
+        return math.hypot(px - sx, py - sy)
+    t = max(0.0, min(1.0, ((px - sx) * dx + (py - sy) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (sx + t * dx), py - (sy + t * dy))
+
+
 class VectorPCB:
     """
     Offline KiCad 10 schematic & PCB design engine powered by Gemini + kicad-cli.
-    Generates populated KiCad schematics and 2-layer auto-routed PCBs with a full
-    1.6mm FR4 stackup, GND copper pours (filled via KiCad's bundled pcbnew),
-    runs ERC/DRC, exports Gerbers + BOM, and auto-opens Top + Bottom 3D previews.
+    Enforces ESP32 pin safety & multi-BEC isolation rules, snaps footprints to 2.54mm,
+    auto-routes 2-layer copper with tapered 0.80mm/0.42mm power traces, carves ESP32
+    antenna keepouts out of filled F.Cu/B.Cu GND pours, runs ERC/DRC, exports Gerbers + BOM,
+    and opens a side-by-side Top + Bottom 3D preview.
     """
 
     def __init__(self, senses_module=None):
@@ -201,6 +241,7 @@ class VectorPCB:
         ft = (fp_type or "header_1x2").strip().lower()
         pads = []
         silk_rects = []
+        keepout_rects = []
 
         def add_pad(num, lx, ly, shape="circle", size=1.65, drill=1.0, large=False):
             pads.append({
@@ -214,19 +255,33 @@ class VectorPCB:
             })
 
         if ft in ("esp32_30pin", "esp32_30", "esp32"):
+            row_w = 25.4
             for i in range(15):
                 add_pad(i + 1, 0.0, i * 2.54, shape="rect" if i == 0 else "circle")
             for i in range(15):
-                add_pad(16 + i, 25.4, (14 - i) * 2.54, shape="circle")
-            silk_rects.append((-1.4, -1.6, 26.8, 14 * 2.54 + 1.6))
-            silk_rects.append((1.6, -1.6, 23.8, 14 * 2.54 + 1.6))
+                add_pad(16 + i, row_w, (14 - i) * 2.54, shape="circle")
+            silk_rects.append((-1.4, -1.6, row_w + 1.4, 14 * 2.54 + 1.6))
+            silk_rects.append((1.6, -1.6, row_w - 1.6, 14 * 2.54 + 1.6))
+            # Copper-pour keepout under PCB Wi-Fi/Bluetooth antenna (Pin 1 / Pin 30 end)
+            keepout_rects.append((1.8, -1.6, row_w - 1.8, 8.5))
+        elif ft in ("esp32_30pin_narrow", "esp32_30_narrow"):
+            row_w = 22.86
+            for i in range(15):
+                add_pad(i + 1, 0.0, i * 2.54, shape="rect" if i == 0 else "circle")
+            for i in range(15):
+                add_pad(16 + i, row_w, (14 - i) * 2.54, shape="circle")
+            silk_rects.append((-1.4, -1.6, row_w + 1.4, 14 * 2.54 + 1.6))
+            silk_rects.append((1.6, -1.6, row_w - 1.6, 14 * 2.54 + 1.6))
+            keepout_rects.append((1.8, -1.6, row_w - 1.8, 8.5))
         elif ft in ("esp32_38pin", "esp32_38"):
+            row_w = 25.4
             for i in range(19):
                 add_pad(i + 1, 0.0, i * 2.54, shape="rect" if i == 0 else "circle")
             for i in range(19):
-                add_pad(20 + i, 25.4, (18 - i) * 2.54, shape="circle")
-            silk_rects.append((-1.4, -1.6, 26.8, 18 * 2.54 + 1.6))
-            silk_rects.append((1.6, -1.6, 23.8, 18 * 2.54 + 1.6))
+                add_pad(20 + i, row_w, (18 - i) * 2.54, shape="circle")
+            silk_rects.append((-1.4, -1.6, row_w + 1.4, 18 * 2.54 + 1.6))
+            silk_rects.append((1.6, -1.6, row_w - 1.6, 18 * 2.54 + 1.6))
+            keepout_rects.append((1.8, -1.6, row_w - 1.8, 8.5))
         elif re.match(r"^header_1x(\d+)$", ft):
             n = max(1, min(int(re.match(r"^header_1x(\d+)$", ft).group(1)), 24))
             for i in range(n):
@@ -289,12 +344,22 @@ class VectorPCB:
             rx, ry = _rot_pt(p["lx"], p["ly"], rotation)
             rot_pads.append({**p, "lx": rx, "ly": ry})
 
-        rot_rects = []
-        for x1, y1, x2, y2 in silk_rects:
-            pts = [_rot_pt(x1, y1, rotation), _rot_pt(x2, y1, rotation), _rot_pt(x2, y2, rotation), _rot_pt(x1, y2, rotation)]
-            xs = [pt[0] for pt in pts]
-            ys = [pt[1] for pt in pts]
-            rot_rects.append((min(xs), min(ys), max(xs), max(ys)))
+        def _rot_rect_list(rects):
+            out = []
+            for x1, y1, x2, y2 in rects:
+                pts = [
+                    _rot_pt(x1, y1, rotation),
+                    _rot_pt(x2, y1, rotation),
+                    _rot_pt(x2, y2, rotation),
+                    _rot_pt(x1, y2, rotation),
+                ]
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                out.append((min(xs), min(ys), max(xs), max(ys)))
+            return out
+
+        rot_rects = _rot_rect_list(silk_rects)
+        rot_keepouts = _rot_rect_list(keepout_rects)
 
         all_x = [p["lx"] - p["size"] / 2 for p in rot_pads] + [p["lx"] + p["size"] / 2 for p in rot_pads]
         all_y = [p["ly"] - p["size"] / 2 for p in rot_pads] + [p["ly"] + p["size"] / 2 for p in rot_pads]
@@ -310,7 +375,14 @@ class VectorPCB:
         for p in rot_pads:
             p["lx"] = round(p["lx"] + shift_x, 3)
             p["ly"] = round(p["ly"] + shift_y, 3)
-        rot_rects = [(round(x1 + shift_x, 3), round(y1 + shift_y, 3), round(x2 + shift_x, 3), round(y2 + shift_y, 3)) for x1, y1, x2, y2 in rot_rects]
+        rot_rects = [
+            (round(x1 + shift_x, 3), round(y1 + shift_y, 3), round(x2 + shift_x, 3), round(y2 + shift_y, 3))
+            for x1, y1, x2, y2 in rot_rects
+        ]
+        rot_keepouts = [
+            (round(x1 + shift_x, 3), round(y1 + shift_y, 3), round(x2 + shift_x, 3), round(y2 + shift_y, 3))
+            for x1, y1, x2, y2 in rot_keepouts
+        ]
 
         bbox = (
             round(min_x + shift_x, 3),
@@ -322,13 +394,14 @@ class VectorPCB:
             "fp_name": f"VECTOR:{ft}",
             "pads": rot_pads,
             "silk_rects": rot_rects,
+            "keepout_rects": rot_keepouts,
             "bbox": bbox,
             "width": round(bbox[2] - bbox[0], 3),
             "height": round(bbox[3] - bbox[1], 3),
         }
 
     # ==========================================================
-    # AI CIRCUIT & LAYOUT BLUEPRINT GENERATOR
+    # AI BLUEPRINT GENERATOR + HARDWARE & NET RULE VALIDATOR
     # ==========================================================
     def _query_llm_json(self, prompt: str, system_instruction: str) -> dict:
         if not self.client:
@@ -341,7 +414,7 @@ class VectorPCB:
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
-                        temperature=0.15,
+                        temperature=0.12,
                     ),
                 )
                 raw = (resp.text or "").strip()
@@ -357,6 +430,184 @@ class VectorPCB:
                 last_err = err
                 continue
         raise RuntimeError(f"All PCB blueprint models failed: {last_err}")
+
+    def _validate_blueprint(self, blueprint: dict) -> list:
+        issues = []
+        comps = blueprint.get("components")
+        if not isinstance(comps, list) or not comps:
+            return ["Blueprint has no components list."]
+
+        power_names = {"gnd", "agnd", "dgnd", "pgnd", "5v", "3v3", "3.3v", "vcc", "vin", "vbat", "vdd"}
+        net_endpoints = {}
+        two_pin_types = {
+            "resistor", "resistor_tht", "r_tht",
+            "diode", "diode_tht", "d_tht",
+            "capacitor", "capacitor_tht", "c_tht",
+            "led", "led_tht",
+            "button", "button_tht", "switch_tht",
+            "terminal_2pin", "screw_2pin", "power_2pin",
+        }
+
+        esc_5v_refs = []
+        has_dedicated_5v_in = False
+
+        # Pass 1: Structural checks & endpoint gathering
+        for idx, comp in enumerate(comps):
+            ref = str(comp.get("ref") or f"U{idx + 1}").strip()
+            val = str(comp.get("value") or "").strip()
+            fp = str(comp.get("footprint") or "header_1x2").strip().lower()
+            geom = self._build_footprint_geometry(fp, 0)
+            valid_pins = {p["num"] for p in geom["pads"]}
+            nets = {str(k).strip(): str(v).strip() for k, v in (comp.get("nets") or {}).items() if str(v).strip()}
+
+            bad_pins = [p for p in nets if p not in valid_pins]
+            if bad_pins:
+                issues.append(f"{ref} ({fp}) references invalid pin number(s) {bad_pins}; valid pins are 1..{len(valid_pins)}.")
+
+            valid_connected = {p: n for p, n in nets.items() if p in valid_pins}
+            for p, n in valid_connected.items():
+                net_endpoints.setdefault(n, []).append((ref, fp, val, p))
+
+            if fp in two_pin_types and len(valid_connected) < 2:
+                issues.append(f"{ref} ({fp}) has only {len(valid_connected)} wired pin(s); both pins 1 and 2 must be assigned to nets.")
+
+            if fp.startswith("header_1x") and len(valid_pins) >= 3:
+                signal_nets = [n for n in valid_connected.values() if n.lower() not in power_names]
+                if not signal_nets:
+                    issues.append(
+                        f"{ref} ({fp}, {val}) has NO signal nets wired — connect its signal pins to matching GPIO/signal nets."
+                    )
+
+            tag_u = f"{ref} {val}".upper()
+            if any(k in tag_u for k in ("BEC", "5V_IN", "PWR_IN", "POWER_IN")) or fp in ("terminal_2pin", "screw_2pin", "power_2pin"):
+                if any(n.lower() in ("5v", "vin", "vcc") for n in valid_connected.values()):
+                    has_dedicated_5v_in = True
+            if "ESC" in tag_u and any(n.lower() in ("5v", "vcc") for n in valid_connected.values()):
+                esc_5v_refs.append(ref)
+
+        # Multi-BEC short prevention
+        if len(esc_5v_refs) >= 2:
+            issues.append(
+                f"Multi-BEC 5V conflict: {len(esc_5v_refs)} ESC headers ({', '.join(esc_5v_refs)}) are all tied to the 5V rail. "
+                f"Only ONE power source should feed 5V (either a dedicated 5V_BEC_IN terminal or a single ESC); "
+                f"leave the 5V pin unconnected on all other ESC headers so BEC regulators do not fight."
+            )
+        elif has_dedicated_5v_in and len(esc_5v_refs) >= 1:
+            issues.append(
+                f"BEC backfeed risk: Dedicated 5V power input exists alongside ESC 5V connection on {', '.join(esc_5v_refs)}. "
+                f"Leave ESC pin 2 (5V) unconnected when using a dedicated 5V BEC input terminal."
+            )
+
+        # Dangling 1-pin net check
+        dangling = sorted(n for n, eps in net_endpoints.items() if len(eps) < 2)
+        if dangling:
+            sample = ", ".join(f"{n} ({net_endpoints[n][0][0]}.pin{net_endpoints[n][0][3]})" for n in dangling[:12])
+            issues.append(
+                f"{len(dangling)} dangling 1-pin net(s) found: {sample}. "
+                f"Every net MUST appear with the EXACT same name on at least 2 pins, or be removed if unused."
+            )
+
+        # Pass 2: ESP32-specific pin safety enforcement (restricted pins allowed ONLY for their exact intentional use cases)
+        for comp in comps:
+            ref = str(comp.get("ref") or "U1").strip()
+            fp = str(comp.get("footprint") or "").strip().lower()
+            if not fp.startswith("esp32"):
+                continue
+            pin_map = ESP32_38PIN_TO_GPIO if "38" in fp else ESP32_30PIN_TO_GPIO
+            nets = {str(k).strip(): str(v).strip() for k, v in (comp.get("nets") or {}).items() if str(v).strip()}
+
+            for pnum, net_name in nets.items():
+                gpio = pin_map.get(pnum, "")
+                if not gpio or gpio in ("EN", "GND", "VIN", "3V3", "5V"):
+                    continue
+                net_u = net_name.upper()
+                peers = [ep for ep in net_endpoints.get(net_name, []) if ep[0] != ref]
+                peer_fps = {ep[1] for ep in peers}
+                peer_tags = " ".join(f"{ep[0]} {ep[2]}" for ep in peers).upper()
+
+                if gpio in ESP32_SPI_FLASH_BUS:
+                    is_flash_prog = any(
+                        k in net_u or k in peer_tags
+                        for k in ("FLASH_PROG", "FLASH_DBG", "SPI_TEST", "FLASH_TEST")
+                    )
+                    is_ext_mem_bus = is_flash_prog or any(
+                        k in net_u or k in peer_tags
+                        for k in ("FLASH", "PSRAM", "QSPI", "EXT_MEM", "SPI_MEM", "SD0", "SD1", "SD2", "SD3")
+                    )
+                    if gpio == "11" and not is_flash_prog:
+                        issues.append(
+                            f"{ref} pin {pnum} (GPIO11 / Flash CS) is reserved strictly for direct flash programming/test headers "
+                            f"(net '{net_name}'). A second SPI Flash/PSRAM chip must use its own separate CS pin; normal parts must use a safe GPIO."
+                        )
+                    elif gpio != "11" and not is_ext_mem_bus:
+                        issues.append(
+                            f"{ref} pin {pnum} (GPIO{gpio} / SPI0-SPI1 Flash Bus) is reserved strictly for shared external SPI Flash/PSRAM "
+                            f"or direct flash programming/test headers — not for '{net_name}'. Move '{net_name}' to a safe GPIO."
+                        )
+                    continue
+
+                is_motor_or_esc = any(k in net_u or k in peer_tags for k in ("PWM", "ESC", "MOTOR", "RELAY", "BUZZ", "SERVO"))
+                is_led = ("led_tht" in peer_fps or "LED" in net_u or "LED" in peer_tags) and not is_motor_or_esc
+                is_output = is_motor_or_esc or is_led or any(k in net_u for k in ("TX", "MOSI", "SCK", "CLK", "SCL", "CS"))
+                is_analog = (
+                    any(k in net_u for k in ("VRX", "VRY", "JOY", "ADC", "POT", "ANALOG", "VBAT_SENSE", "NTC"))
+                    and not net_u.endswith("_SW")
+                    and "BTN" not in net_u
+                )
+                is_button = ("button_tht" in peer_fps or "switch_tht" in peer_fps or "BTN" in net_u or net_u.endswith("_SW"))
+                is_boot_btn = is_button and ("BOOT" in net_u or "BOOT" in peer_tags or "FLASH" in net_u)
+                is_usb_dbg = any(k in net_u or k in peer_tags for k in ("USB", "UART0", "DEBUG", "DBG", "PROG", "FTDI"))
+
+                if gpio in ESP32_STRAPPING_HIGH_RISK:
+                    if gpio == "0" and is_boot_btn:
+                        pass  # Intentional BOOT/flash button use case
+                    elif gpio == "2" and is_led:
+                        pass  # Intentional status LED use case
+                    else:
+                        issues.append(
+                            f"{ref} pin {pnum} (GPIO{gpio}) is a boot-critical strapping pin (net '{net_name}'). "
+                            f"Reserve GPIO0 for BOOT buttons, GPIO2 for status LEDs, and avoid GPIO12 for ESCs/pull-ups; "
+                            f"move '{net_name}' to a safe GPIO (e.g. D25, D26, D27, D13, D18, D19, D23, D32, D33, D4)."
+                        )
+                elif is_motor_or_esc and gpio in ESP32_BOOT_GLITCH:
+                    issues.append(
+                        f"{ref} pin {pnum} (GPIO{gpio}) glitches/pulses at boot and must NOT drive ESC/motor/relay net '{net_name}'. "
+                        f"Use clean GPIOs like D25, D26, D27, D13, D18, D19, D23, D32, D33."
+                    )
+
+                if gpio in ESP32_UART0 and not is_usb_dbg:
+                    issues.append(
+                        f"{ref} pin {pnum} (GPIO{gpio} / UART0 USB serial) is reserved for USB programming/debug headers (net '{net_name}'). "
+                        f"Use UART2 (pin 21=RX2/D16, pin 22=TX2/D17) or another safe GPIO instead."
+                    )
+
+                if gpio in ESP32_INPUT_ONLY:
+                    if is_output:
+                        issues.append(
+                            f"{ref} pin {pnum} (GPIO{gpio}) is INPUT-ONLY and cannot drive output net '{net_name}'. Move to an output-capable GPIO."
+                        )
+                    elif is_button:
+                        issues.append(
+                            f"{ref} pin {pnum} (GPIO{gpio}) has NO internal pull-up resistor for button net '{net_name}'. "
+                            f"Move button '{net_name}' to a GPIO with internal pull-up (e.g. D25, D26, D27, D13, D18, D19, D23, D32, D33)."
+                        )
+
+                if is_analog and gpio in ESP32_ADC2:
+                    issues.append(
+                        f"{ref} pin {pnum} (GPIO{gpio}) is an ADC2 pin and fails when Wi-Fi/ESP-NOW is active (analog net '{net_name}'). "
+                        f"Move analog input '{net_name}' to an ADC1 pin (VP/36, VN/39, D34, D35, D32, D33)."
+                    )
+
+        return issues
+
+    def _find_dangling_nets_in_layout(self, layout: dict) -> list:
+        counts = {}
+        for comp in layout["components"]:
+            for p in comp["geom"]["pads"]:
+                n = comp["nets"].get(p["num"], "")
+                if n:
+                    counts[n] = counts.get(n, 0) + 1
+        return sorted(n for n, c in counts.items() if c < 2)
 
     def _generate_board_blueprint(self, goal: str, width_mm: float = 0, height_mm: float = 0) -> dict:
         system_instruction = (
@@ -375,29 +626,59 @@ class VectorPCB:
             '      "y_mm": 8,\n'
             '      "rotation": 90,\n'
             '      "pin_names": {"1": "EN", "2": "VP"},\n'
-            '      "nets": {"14": "GND", "15": "5V", "26": "SDA", "29": "SCL"}\n'
+            '      "nets": {"14": "GND", "15": "5V", "4": "JOY1_X", "5": "JOY1_Y"}\n'
             "    }\n"
             "  ]\n"
             "}\n\n"
             "ALLOWED FOOTPRINT NAMES (use ONLY these exact strings):\n"
-            "- esp32_30pin (30-pin DevKit: pins 1-15 left [1=EN,2=VP,3=VN,4=D34,5=D35,6=D32,7=D33,8=D25,9=D26,10=D27,11=D14,12=D12,13=D13,14=GND,15=VIN], pins 16-30 right [16=3V3,17=GND,18=D15,19=D2,20=D4,21=RX2,22=TX2,23=D5,24=D18,25=D19,26=D21,27=RX0,28=TX0,29=D22,30=D23])\n"
+            "- esp32_30pin (25.4mm wide 30-pin DevKit: pins 1-15 left [1=EN,2=VP/GPIO36,3=VN/GPIO39,4=D34,5=D35,6=D32,7=D33,8=D25,9=D26,10=D27,11=D14,12=D12,13=D13,14=GND,15=VIN], pins 16-30 right [16=3V3,17=GND,18=D15,19=D2,20=D4,21=RX2/D16,22=TX2/D17,23=D5,24=D18,25=D19,26=D21,27=RX0/D3,28=TX0/D1,29=D22,30=D23])\n"
+            "- esp32_30pin_narrow (22.86mm narrow 9-hole 30-pin DevKit — same pinout, use ONLY if user requests narrow 30-pin)\n"
             "- esp32_38pin\n"
-            "- header_1x2, header_1x3, header_1x4, header_1x6, header_1x8, header_1x10 (up to header_1x24)\n"
+            "- header_1x2, header_1x3, header_1x4, header_1x5, header_1x6, header_1x8, header_1x10 (up to header_1x24)\n"
             "- header_2x3, header_2x4, header_2x5 (up to header_2x20)\n"
             "- resistor_tht, capacitor_tht, led_tht, diode_tht, button_tht\n"
             "- terminal_2pin, terminal_3pin, to220, dip_8, dip_14, dip_16\n\n"
-            "PLACEMENT & WIRING RULES:\n"
-            "1. Use clean net names like '5V', '3V3', 'GND', 'SDA', 'SCL', 'PWM1', 'PWM2', 'TX', 'RX', 'LED_A'. Every net MUST appear on at least 2 pins so real copper traces get routed.\n"
-            "2. Keep x_mm and y_mm inside the board (at least 6mm from edges) and space components apart so they do not overlap.\n"
-            "3. rotation must be 0, 90, 180, or 270.\n"
-            "4. For a 30-pin ESP32 on a landscape board (width > height), rotation=90 lays it horizontally so other connectors fit comfortably beside or below it.\n"
-            "5. Always include decoupling capacitor(s) or a power indicator LED + current-limiting resistor if appropriate for a clean real-world board."
+            "CRITICAL HARDWARE & WIRING RULES (STRICTLY VALIDATED BY CODE):\n"
+            "1. ZERO DANGLING NETS: Every single net name MUST appear identically on at least 2 pins. NEVER leave unused labels on U1.\n"
+            "2. WIRE EVERY PERIPHERAL COMPLETELY: Every 2-pin part must wire BOTH pins 1 & 2. Every joystick/sensor header must wire power, GND, and signal pins.\n"
+            "3. ESP32 PIN SAFETY & INTENTIONAL USE CASES (MANDATORY):\n"
+            "   - SPI FLASH BUS PINS GPIO6-11 (38-pin): Reserve GPIO6(CLK), GPIO7(SD0), GPIO8(SD1), GPIO9(SD2), GPIO10(SD3) STRICTLY for shared external SPI Flash/PSRAM expansion or direct flash programming/test headers; reserve GPIO11(Flash CS) STRICTLY for direct flash programming/test headers (an external Flash/PSRAM must use a separate CS pin). Never attach ESCs, buttons, LEDs, joysticks, I2C, or UART here.\n"
+            "   - BOOT STRAPPING PINS: Reserve GPIO0 for BOOT buttons only, GPIO2 for status LEDs only, and avoid GPIO12 (pin 12) for ESCs, pull-ups, or general I/O.\n"
+            "   - BOOT-GLITCH PINS: Never use GPIO5 (pin 23), GPIO14 (pin 11), or GPIO15 (pin 18) for ESCs, motors, or relays (fine for SPI CS/CLK or harmless digital I/O).\n"
+            "   - USB SERIAL UART0 (pin 27=RX0, pin 28=TX0): Reserve for USB programming/debug headers only; use UART2 (pin 21=RX2, pin 22=TX2) for receivers/GPS.\n"
+            "   - INPUT-ONLY PINS (2=VP/36, 3=VN/39, 4=D34, 5=D35): Cannot drive outputs/PWM/LEDs and have NO internal pull-ups — use strictly for analog ADC1 inputs (joysticks/sensors).\n"
+            "   - ANALOG + WI-FI RULE: Connect ALL analog inputs (VRX, VRY, POT, battery sense) ONLY to ADC1 pins (2=VP, 3=VN, 4=D34, 5=D35, 6=D32, 7=D33), NEVER ADC2.\n"
+            "   - SAFEST EVERYDAY DIGITAL/PWM/BUTTON PINS: D25(8), D26(9), D27(10), D13(13), D4(20), RX2(21), TX2(22), D18(24), D19(25), D21(26), D22(29), D23(30), D32(6), D33(7).\n"
+            "4. MULTI-BEC ESC SAFETY: Never tie multiple ESC 5V BEC pins together. If a dedicated 5V_BEC_IN terminal exists, leave pin 2 (5V) unconnected on ALL ESC headers (connect only SIG + GND). Otherwise connect 5V on ONLY ONE ESC.\n"
+            "5. Keep x_mm and y_mm >= 8mm from edges and space components cleanly. For landscape boards (width > height), rotation=90 lays ESP32 horizontally."
         )
         size_hint = ""
         if width_mm > 0 and height_mm > 0:
             size_hint = f"\nUse board_width_mm={width_mm} and board_height_mm={height_mm} (increase slightly ONLY if components physically cannot fit)."
-        prompt = f"Design a complete, practical PCB blueprint for:\n{goal}{size_hint}\nReturn ONLY raw JSON."
-        return self._query_llm_json(prompt, system_instruction)
+
+        prompt = f"Design a complete, hardware-safe, fully wired PCB blueprint for:\n{goal}{size_hint}\nReturn ONLY raw JSON."
+        blueprint = self._query_llm_json(prompt, system_instruction)
+
+        for _attempt in range(2):
+            issues = self._validate_blueprint(blueprint)
+            if not issues:
+                break
+            if self.senses:
+                self.senses.speak(f"Detected {len(issues)} hardware/wiring issue(s) in AI blueprint; repairing...")
+            repair_prompt = (
+                f"Fix ALL hardware and wiring errors in this PCB blueprint JSON for goal: {goal}{size_hint}\n\n"
+                f"CURRENT BROKEN JSON:\n{json.dumps(blueprint, indent=2)}\n\n"
+                f"VALIDATION ERRORS TO FIX:\n- " + "\n- ".join(issues) + "\n\n"
+                f"Return ONLY the corrected raw JSON obeying every ESP32 pin safety, BEC isolation, and zero-dangling-net rule."
+            )
+            try:
+                candidate = self._query_llm_json(repair_prompt, system_instruction)
+                if len(self._validate_blueprint(candidate)) <= len(issues):
+                    blueprint = candidate
+            except Exception:
+                break
+
+        return blueprint
 
     # ==========================================================
     # COLLISION-FREE PLACEMENT + 2-LAYER GRID AUTOROUTER
@@ -420,21 +701,23 @@ class VectorPCB:
             return not (a[2] + pad_gap <= b[0] or a[0] >= b[2] + pad_gap or a[3] + pad_gap <= b[1] or a[1] >= b[3] + pad_gap)
 
         def try_place(geom, req_rx, req_ry, board_w, board_h):
-            margin = 5.08
+            side_margin = 5.08
+            top_margin = 7.62  # Keeps top title silkscreen clear of components
+            bot_margin = 5.08
             bx0, by0, bx1, by1 = geom["bbox"]
             cand_list = [(_snap(req_rx, GRID_MM), _snap(req_ry, GRID_MM))]
-            max_rx = board_w - margin - geom["width"]
-            max_ry = board_h - margin - geom["height"]
-            if max_rx < margin or max_ry < margin:
+            max_rx = board_w - side_margin - geom["width"]
+            max_ry = board_h - bot_margin - geom["height"]
+            if max_rx < side_margin or max_ry < top_margin:
                 return None
 
             gy_vals = []
-            cy = margin
+            cy = top_margin
             while cy <= max_ry + 0.01:
                 gy_vals.append(_snap(cy, GRID_MM))
                 cy += GRID_MM
             gx_vals = []
-            cx = margin
+            cx = side_margin
             while cx <= max_rx + 0.01:
                 gx_vals.append(_snap(cx, GRID_MM))
                 cx += GRID_MM
@@ -448,9 +731,9 @@ class VectorPCB:
             cand_list.extend([(gx, gy) for _, gx, gy in grid_cands])
 
             for rx, ry in cand_list:
-                if rx < margin - 0.1 or ry < margin - 0.1:
+                if rx < side_margin - 0.1 or ry < top_margin - 0.1:
                     continue
-                if rx + geom["width"] > board_w - margin + 0.1 or ry + geom["height"] > board_h - margin + 0.1:
+                if rx + geom["width"] > board_w - side_margin + 0.1 or ry + geom["height"] > board_h - bot_margin + 0.1:
                     continue
                 wx, wy = round(x0 + rx, 3), round(y0 + ry, 3)
                 box = (wx + bx0, wy + by0, wx + bx1, wy + by1)
@@ -473,11 +756,11 @@ class VectorPCB:
             spot = try_place(geom, req_rx, req_ry, w, h)
             if spot is None:
                 w = _snap(max(w + 15.24, geom["width"] + 15.24), ROUTE_GRID_MM)
-                h = _snap(max(h + 12.70, geom["height"] + 12.70), ROUTE_GRID_MM)
+                h = _snap(max(h + 12.70, geom["height"] + 15.24), ROUTE_GRID_MM)
                 hole_offsets = [(4.0, 4.0), (w - 4.0, 4.0), (4.0, h - 4.0), (w - 4.0, h - 4.0)] if mounting_holes else []
                 spot = try_place(geom, req_rx, req_ry, w, h)
             if spot is None:
-                wx, wy = round(x0 + 6.35, 3), round(y0 + 6.35, 3)
+                wx, wy = round(x0 + 6.35, 3), round(y0 + 7.62, 3)
                 bx0, by0, bx1, by1 = geom["bbox"]
                 box = (wx + bx0, wy + by0, wx + bx1, wy + by1)
             else:
@@ -511,6 +794,7 @@ class VectorPCB:
     def _route_board(self, layout: dict, net_name_to_id: dict):
         x0, y0 = layout["x0"], layout["y0"]
         w, h = layout["width"], layout["height"]
+        x1, y1 = x0 + w, y0 + h
         nx = int(round(w / ROUTE_GRID_MM)) + 1
         ny = int(round(h / ROUTE_GRID_MM)) + 1
 
@@ -524,6 +808,7 @@ class VectorPCB:
         pad_cells = {}
         large_pad_guard = {}
         hard_blocked = set()
+        all_world_pads = []
 
         for gx in range(nx):
             hard_blocked.add((gx, 0))
@@ -532,8 +817,8 @@ class VectorPCB:
             hard_blocked.add((0, gy))
             hard_blocked.add((nx - 1, gy))
 
-        for hx, hy in layout["hole_offsets"]:
-            hcx, hcy = x0 + hx, y0 + hy
+        world_holes = [(x0 + hx, y0 + hy) for hx, hy in layout["hole_offsets"]]
+        for hcx, hcy in world_holes:
             for gx in range(nx):
                 for gy in range(ny):
                     wx, wy = to_world(gx, gy)
@@ -551,8 +836,9 @@ class VectorPCB:
                 pad_cells[(gx, gy)] = nid
                 occ[0][(gx, gy)] = nid if nid else -1
                 occ[1][(gx, gy)] = nid if nid else -1
+                eff_r = (p["size"] / 2.0) * (1.4142 if p["shape"] == "rect" else 1.0)
+                all_world_pads.append((wx, wy, eff_r, nid))
                 if p.get("large"):
-                    # Guard all 8 surrounding cells (sides + diagonal corners) against foreign tracks
                     guard_val = nid if nid else -1
                     for dx in (-1, 0, 1):
                         for dy in (-1, 0, 1):
@@ -610,7 +896,7 @@ class VectorPCB:
                 best_g[st] = 0.0
 
             expansions = 0
-            max_exp = 14000
+            max_exp = 20000
             found_state = None
 
             while pq and expansions < max_exp:
@@ -659,13 +945,30 @@ class VectorPCB:
             path.reverse()
             return path
 
+        def power_segment_width(sx, sy, ex, ey, nid) -> float:
+            # Auto-widen power rails to 0.80mm in open space; neck to 0.42mm beside foreign pads/edges
+            edge_margin = 0.75
+            if min(sx, ex) <= x0 + edge_margin or max(sx, ex) >= x1 - edge_margin:
+                return 0.42
+            if min(sy, ey) <= y0 + edge_margin or max(sy, ey) >= y1 - edge_margin:
+                return 0.42
+            for hcx, hcy in world_holes:
+                if _seg_dist_to_pt(sx, sy, ex, ey, hcx, hcy) < 2.55:
+                    return 0.42
+            for px, py, eff_r, pnid in all_world_pads:
+                if pnid == nid:
+                    continue
+                if _seg_dist_to_pt(sx, sy, ex, ey, px, py) < eff_r + 0.68:
+                    return 0.42
+            return 0.80
+
         segments = []
         vias = []
         routed_links = 0
         total_links = 0
 
         id_to_name = {v: k for k, v in net_name_to_id.items()}
-        power_keywords = ("gnd", "5v", "3v3", "3.3v", "vcc", "vin", "vbat", "vdd")
+        power_keywords = ("gnd", "agnd", "dgnd", "pgnd", "5v", "3v3", "3.3v", "vcc", "vin", "vbat", "vdd")
         net_order = sorted(
             [nid for nid, plist in net_pads.items() if len(plist) >= 2],
             key=lambda nid: (1 if id_to_name.get(nid, "").lower() in power_keywords else 0, len(net_pads[nid])),
@@ -674,7 +977,6 @@ class VectorPCB:
         for nid in net_order:
             nname = id_to_name.get(nid, "")
             is_power = nname.lower() in power_keywords
-            track_w = 0.35 if is_power else 0.25
 
             uniq = []
             seen_xy = set()
@@ -711,17 +1013,21 @@ class VectorPCB:
                 for gx, gy, lay in path:
                     occ[lay][(gx, gy)] = nid
 
+                def emit_seg(a_node, b_node, lay_idx):
+                    sx, sy = to_world(a_node[0], a_node[1])
+                    ex, ey = to_world(b_node[0], b_node[1])
+                    tw = power_segment_width(sx, sy, ex, ey, nid) if is_power else 0.25
+                    segments.append((sx, sy, ex, ey, tw, "F.Cu" if lay_idx == 0 else "B.Cu", nid))
+
                 seg_start = path[0]
                 prev = path[0]
                 curr_dir = None
                 for node in path[1:]:
                     if node[2] != prev[2]:
                         if (seg_start[0], seg_start[1]) != (prev[0], prev[1]):
-                            sx, sy = to_world(seg_start[0], seg_start[1])
-                            ex, ey = to_world(prev[0], prev[1])
-                            segments.append((sx, sy, ex, ey, track_w, "F.Cu" if prev[2] == 0 else "B.Cu", nid))
+                            emit_seg(seg_start, prev, prev[2])
                         vx, vy = to_world(node[0], node[1])
-                        vias.append((vx, vy, nid))
+                        vias.append((vx, vy, nid, is_power))
                         occ[0][(node[0], node[1])] = nid
                         occ[1][(node[0], node[1])] = nid
                         seg_start = node
@@ -729,22 +1035,18 @@ class VectorPCB:
                     else:
                         step_dir = (node[0] - prev[0], node[1] - prev[1])
                         if curr_dir is not None and step_dir != curr_dir:
-                            sx, sy = to_world(seg_start[0], seg_start[1])
-                            ex, ey = to_world(prev[0], prev[1])
-                            segments.append((sx, sy, ex, ey, track_w, "F.Cu" if prev[2] == 0 else "B.Cu", nid))
+                            emit_seg(seg_start, prev, prev[2])
                             seg_start = prev
                         curr_dir = step_dir
                     prev = node
 
                 if (seg_start[0], seg_start[1]) != (prev[0], prev[1]):
-                    sx, sy = to_world(seg_start[0], seg_start[1])
-                    ex, ey = to_world(prev[0], prev[1])
-                    segments.append((sx, sy, ex, ey, track_w, "F.Cu" if prev[2] == 0 else "B.Cu", nid))
+                    emit_seg(seg_start, prev, prev[2])
 
         return segments, vias, routed_links, total_links
 
     # ==========================================================
-    # GND COPPER POUR HELPERS (ZONE GENERATION + NATIVE FILL)
+    # GND COPPER POUR + ANTENNA KEEPOUT HELPERS
     # ==========================================================
     def _find_gnd_net(self, net_name_to_id: dict):
         lower_map = {k.lower(): (k, v) for k, v in net_name_to_id.items()}
@@ -808,6 +1110,49 @@ class VectorPCB:
             )
         return blocks
 
+    def _build_antenna_keepout_blocks(self, layout: dict) -> list:
+        blocks = []
+        for comp in layout["components"]:
+            for kx1, ky1, kx2, ky2 in comp["geom"].get("keepout_rects") or []:
+                wx1 = round(comp["x"] + kx1, 2)
+                wy1 = round(comp["y"] + ky1, 2)
+                wx2 = round(comp["x"] + kx2, 2)
+                wy2 = round(comp["y"] + ky2, 2)
+                for layer in ("F.Cu", "B.Cu"):
+                    blocks.append(
+                        f'  (zone\n'
+                        f'    (net 0)\n'
+                        f'    (net_name "")\n'
+                        f'    (layer "{layer}")\n'
+                        f'    (uuid "{uuid.uuid4()}")\n'
+                        f'    (hatch edge 0.5)\n'
+                        f'    (connect_pads\n'
+                        f'      (clearance 0)\n'
+                        f'    )\n'
+                        f'    (min_thickness 0.25)\n'
+                        f'    (keepout\n'
+                        f'      (tracks allowed)\n'
+                        f'      (vias allowed)\n'
+                        f'      (pads allowed)\n'
+                        f'      (copperpour not_allowed)\n'
+                        f'      (footprints allowed)\n'
+                        f'    )\n'
+                        f'    (fill\n'
+                        f'      (thermal_gap 0.5)\n'
+                        f'      (thermal_bridge_width 0.5)\n'
+                        f'    )\n'
+                        f'    (polygon\n'
+                        f'      (pts\n'
+                        f'        (xy {wx1:.2f} {wy1:.2f})\n'
+                        f'        (xy {wx2:.2f} {wy1:.2f})\n'
+                        f'        (xy {wx2:.2f} {wy2:.2f})\n'
+                        f'        (xy {wx1:.2f} {wy2:.2f})\n'
+                        f'      )\n'
+                        f'    )\n'
+                        f'  )'
+                    )
+        return blocks
+
     def _fill_zones_with_kicad(self, pcb_path: str):
         if not self.kicad_python:
             return False, 0, "KiCad bundled python.exe not found (open PCB in KiCad and press B to fill zones)."
@@ -849,6 +1194,62 @@ class VectorPCB:
         if poly_count > 0:
             return True, poly_count, f"filled {poly_count} copper polygon(s)"
         return False, 0, "Zone filler ran, but no filled_polygon data was written (press B in KiCad to inspect)."
+
+    # ==========================================================
+    # COLLISION-FREE SILKSCREEN LABEL PLACEMENT
+    # ==========================================================
+    def _pick_ref_label_pos(self, comp: dict, layout: dict, title_box, placed_label_boxes: list):
+        g = comp["geom"]
+        bx0, by0, bx1, by1 = g["bbox"]
+        if comp["footprint"].startswith("esp32"):
+            return round((bx0 + bx1) / 2.0, 2), round((by0 + by1) / 2.0, 2)
+
+        x0, y0 = layout["x0"], layout["y0"]
+        x1, y1 = x0 + layout["width"], y0 + layout["height"]
+        tw = max(1.8, len(comp["ref"]) * 0.85)
+        th = 1.15
+
+        candidates = [
+            ((bx0 + bx1) / 2.0, by0 - 1.55),            # top
+            ((bx0 + bx1) / 2.0, by1 + 1.55),            # bottom
+            (bx0 - tw / 2.0 - 0.8, (by0 + by1) / 2.0),  # left
+            (bx1 + tw / 2.0 + 0.8, (by0 + by1) / 2.0),  # right
+        ]
+
+        obstacles = [title_box] + list(placed_label_boxes)
+        for hx, hy in layout["hole_offsets"]:
+            obstacles.append((x0 + hx - 3.2, y0 + hy - 3.2, x0 + hx + 3.2, y0 + hy + 3.2))
+        for other in layout["components"]:
+            if other["idx"] == comp["idx"]:
+                continue
+            ob = other["geom"]["bbox"]
+            obstacles.append((
+                other["x"] + ob[0] - 0.4,
+                other["y"] + ob[1] - 0.4,
+                other["x"] + ob[2] + 0.4,
+                other["y"] + ob[3] + 0.4,
+            ))
+
+        def overlaps(a, b):
+            return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+        for lx, ly in candidates:
+            wx, wy = comp["x"] + lx, comp["y"] + ly
+            lbox = (wx - tw / 2.0, wy - th / 2.0, wx + tw / 2.0, wy + th / 2.0)
+            if lbox[0] < x0 + 1.2 or lbox[2] > x1 - 1.2 or lbox[1] < y0 + 1.2 or lbox[3] > y1 - 1.2:
+                continue
+            if not any(overlaps(lbox, obs) for obs in obstacles):
+                placed_label_boxes.append(lbox)
+                return round(lx, 2), round(ly, 2)
+
+        fx, fy = candidates[0]
+        placed_label_boxes.append((
+            comp["x"] + fx - tw / 2.0,
+            comp["y"] + fy - th / 2.0,
+            comp["x"] + fx + tw / 2.0,
+            comp["y"] + fy + th / 2.0,
+        ))
+        return round(fx, 2), round(fy, 2)
 
     # ==========================================================
     # KICAD 10 FILE WRITERS (.kicad_pro, .kicad_sch, .kicad_pcb)
@@ -1012,7 +1413,7 @@ class VectorPCB:
             f'(kicad_sch\n'
             f'  (version 20231120)\n'
             f'  (generator "vector_pcb")\n'
-            f'  (generator_version "2.3")\n'
+            f'  (generator_version "2.6")\n'
             f'  (uuid "{root_sch_uuid}")\n'
             f'  (paper "A4")\n'
             f'  (title_block\n'
@@ -1054,8 +1455,12 @@ class VectorPCB:
             for ax, ay, bx, by in edge_lines
         ]
 
+        title_cx = (x0 + x1) / 2.0
+        title_cy = y0 + 2.2
+        title_hw = max(6.0, len(slug) * 0.72)
+        title_box = (title_cx - title_hw, y0 + 0.8, title_cx + title_hw, y0 + 3.8)
         title_block = (
-            f'  (gr_text "{slug}" (at {(x0 + x1) / 2:.2f} {y0 + 2.0:.2f} 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}")\n'
+            f'  (gr_text "{slug}" (at {title_cx:.2f} {title_cy:.2f} 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}")\n'
             f'    (effects (font (size 1.2 1.2) (thickness 0.20)))\n'
             f'  )'
         )
@@ -1077,18 +1482,15 @@ class VectorPCB:
                 f'  )'
             )
 
+        placed_label_boxes = []
         for comp in layout["components"]:
             g = comp["geom"]
             ref = comp["ref"]
             safe_val = comp["value"].replace('"', "")
             bx0, by0, bx1, by1 = g["bbox"]
-            ref_x = round((bx0 + bx1) / 2.0, 2)
-            if comp["footprint"].startswith("esp32"):
-                ref_y = round((by0 + by1) / 2.0, 2)
-                val_y = round((by0 + by1) / 2.0 + 2.2, 2)
-            else:
-                ref_y = round(by0 - 1.25, 2)
-                val_y = round(by1 + 1.25, 2)
+            ref_x, ref_y = self._pick_ref_label_pos(comp, layout, title_box, placed_label_boxes)
+            val_x = round((bx0 + bx1) / 2.0, 2)
+            val_y = round((by0 + by1) / 2.0 + 2.2, 2) if comp["footprint"].startswith("esp32") else round(by1 + 1.25, 2)
 
             lines = [
                 f'  (footprint "{g["fp_name"]}"',
@@ -1096,7 +1498,7 @@ class VectorPCB:
                 f'    (uuid "{uuid.uuid4()}")',
                 f'    (at {comp["x"]:.3f} {comp["y"]:.3f})',
                 f'    (property "Reference" "{ref}" (at {ref_x:.2f} {ref_y:.2f} 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}") (effects (font (size 0.85 0.85) (thickness 0.14))))',
-                f'    (property "Value" "{safe_val}" (at {ref_x:.2f} {val_y:.2f} 0) (layer "F.Fab") (uuid "{uuid.uuid4()}") (effects (font (size 0.8 0.8) (thickness 0.12))))',
+                f'    (property "Value" "{safe_val}" (at {val_x:.2f} {val_y:.2f} 0) (layer "F.Fab") (uuid "{uuid.uuid4()}") (effects (font (size 0.8 0.8) (thickness 0.12))))',
                 f'    (attr through_hole)',
             ]
             for sx1, sy1, sx2, sy2 in g["silk_rects"]:
@@ -1111,7 +1513,8 @@ class VectorPCB:
             for p in g["pads"]:
                 nname = comp["nets"].get(p["num"], "")
                 nid = net_name_to_id.get(nname, 0)
-                net_clause = f' (net {nid} "{nname.replace(chr(34), "")}")' if nid else ""
+                safe_pnet = nname.replace('"', "")
+                net_clause = f' (net {nid} "{safe_pnet}")' if nid else ""
                 lines.append(
                     f'    (pad "{p["num"]}" thru_hole {p["shape"]} (at {p["lx"]:.3f} {p["ly"]:.3f}) '
                     f'(size {p["size"]:.2f} {p["size"]:.2f}) (drill {p["drill"]:.2f}) '
@@ -1125,17 +1528,20 @@ class VectorPCB:
             f'(width {tw:.2f}) (layer "{lay}") (net {nid}) (uuid "{uuid.uuid4()}"))'
             for sx, sy, ex, ey, tw, lay, nid in segments
         ]
-        via_blocks = [
-            f'  (via (at {vx:.3f} {vy:.3f}) (size 0.60) (drill 0.30) '
-            f'(layers "F.Cu" "B.Cu") (net {nid}) (uuid "{uuid.uuid4()}"))'
-            for vx, vy, nid in vias
-        ]
+        via_blocks = []
+        for vx, vy, nid, is_pwr in vias:
+            v_size = 0.75 if is_pwr else 0.60
+            v_drill = 0.35 if is_pwr else 0.30
+            via_blocks.append(
+                f'  (via (at {vx:.3f} {vy:.3f}) (size {v_size:.2f}) (drill {v_drill:.2f}) '
+                f'(layers "F.Cu" "B.Cu") (net {nid}) (uuid "{uuid.uuid4()}"))'
+            )
 
         zone_blocks = []
         if add_gnd_pour:
             gnd_name, gnd_id = self._find_gnd_net(net_name_to_id)
             if gnd_id > 0:
-                zone_blocks = self._build_gnd_pour_blocks(
+                zone_blocks.extend(self._build_gnd_pour_blocks(
                     gnd_name=gnd_name,
                     gnd_id=gnd_id,
                     x0=x0,
@@ -1143,13 +1549,14 @@ class VectorPCB:
                     x1=x1,
                     y1=y1,
                     pour_layers=tuple(pour_layers or ("F.Cu", "B.Cu")),
-                )
+                ))
+        keepout_blocks = self._build_antenna_keepout_blocks(layout)
 
         pcb_content = (
             '(kicad_pcb\n'
             '  (version 20240108)\n'
             '  (generator "vector_pcb")\n'
-            '  (generator_version "2.3")\n'
+            '  (generator_version "2.6")\n'
             '  (general\n'
             '    (thickness 1.6)\n'
             '    (legacy_teardrops no)\n'
@@ -1196,12 +1603,13 @@ class VectorPCB:
             + "\n".join(seg_blocks) + "\n"
             + "\n".join(via_blocks) + "\n"
             + ("\n".join(zone_blocks) + "\n" if zone_blocks else "")
+            + ("\n".join(keepout_blocks) + "\n" if keepout_blocks else "")
             + ')\n'
         )
         with open(pcb_path, "w", encoding="utf-8") as f:
             f.write(pcb_content)
 
-        return pro_path, sch_path, pcb_path
+        return pro_path, sch_path, pcb_path, len(keepout_blocks) // 2
 
     # ==========================================================
     # 3D PREVIEW RENDERERS (TOP + BOTTOM SIDE-BY-SIDE)
@@ -1253,7 +1661,7 @@ class VectorPCB:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{safe_title} — Top & Bottom 3D Preview</title>
+<title>{safe_title}_3d_preview — Top & Bottom 3D PCB</title>
 <style>
   * {{ box-sizing: border-box; }}
   body {{
@@ -1369,7 +1777,9 @@ class VectorPCB:
             except Exception as e:
                 return f"Failed to generate PCB blueprint: {e}"
 
+        hw_issues = self._validate_blueprint(blueprint)
         layout = self._layout_components(blueprint, forced_w=board_width_mm, forced_h=board_height_mm)
+        dangling_nets = self._find_dangling_nets_in_layout(layout)
 
         net_names = []
         for comp in layout["components"]:
@@ -1385,7 +1795,7 @@ class VectorPCB:
             segments, vias, routed_links, total_links = self._route_board(layout, net_name_to_id)
 
         active_layers = tuple(pour_layers or ("F.Cu", "B.Cu"))
-        pro_path, sch_path, pcb_path = self._write_kicad_project_files(
+        pro_path, sch_path, pcb_path, keepout_count = self._write_kicad_project_files(
             slug,
             proj_dir,
             layout,
@@ -1396,14 +1806,14 @@ class VectorPCB:
             pour_layers=active_layers,
         )
 
-        # Fill GND copper pour zones using KiCad's native pcbnew engine before DRC/exports
         gnd_name, gnd_id = self._find_gnd_net(net_name_to_id)
         if add_gnd_pour and gnd_id > 0:
             if self.senses:
                 self.senses.speak(f"Filling {gnd_name} copper pour on {' + '.join(active_layers)}...")
             filled_ok, _poly_count, fill_msg = self._fill_zones_with_kicad(pcb_path)
             status_tag = "filled" if filled_ok else "unfilled"
-            pour_summary = f"GND Pour ({gnd_name} on {' + '.join(active_layers)}): {status_tag} — {fill_msg}"
+            ko_note = f" + {keepout_count} RF antenna keepout(s)" if keepout_count else ""
+            pour_summary = f"GND Pour ({gnd_name} on {' + '.join(active_layers)}): {status_tag} — {fill_msg}{ko_note}"
         elif add_gnd_pour:
             pour_summary = "GND Pour: skipped (no GND net found in blueprint)"
         else:
@@ -1434,10 +1844,24 @@ class VectorPCB:
                     else:
                         break
 
+        wide_pwr_segs = sum(1 for seg in segments if seg[4] >= 0.79)
+        if hw_issues:
+            hw_check_line = f"- Hardware Safety WARNING ({len(hw_issues)}): " + " | ".join(hw_issues[:3])
+        else:
+            hw_check_line = "- Hardware Safety: Clean (ESP32 pin rules, BEC isolation, & 0 dangling nets verified)"
+
+        net_check_line = (
+            f"- Net Check WARNING: {len(dangling_nets)} dangling 1-pin net(s) ({', '.join(dangling_nets[:10])})"
+            if dangling_nets
+            else f"- Net Check: Clean ({len(net_name_to_id)}/{len(net_name_to_id)} nets have 2+ pins, 0 dangling)"
+        )
+
         summary_lines = [
             f"Designed populated KiCad 10 PCB '{slug}' ({layout['width']:.1f}mm x {layout['height']:.1f}mm, 2-layer FR4).",
             f"- Components placed: {len(layout['components'])} (+ {len(layout['hole_offsets'])} M3 mounting holes)",
-            f"- Nets & Routing: {len(net_name_to_id)} nets, {routed_links}/{total_links} connections auto-routed ({len(segments)} tracks, {len(vias)} vias)",
+            f"- Nets & Routing: {len(net_name_to_id)} nets, {routed_links}/{total_links} connections auto-routed ({len(segments)} tracks, {wide_pwr_segs} wide 0.80mm power segs, {len(vias)} vias)",
+            net_check_line,
+            hw_check_line,
             f"- {pour_summary}",
             f"- {erc_first}",
             f"- {drc_first}",
@@ -1460,7 +1884,7 @@ class VectorPCB:
         os.makedirs(proj_dir, exist_ok=True)
 
         layout = self._layout_components({"components": [], "mounting_holes": False}, forced_w=board_width_mm, forced_h=board_height_mm)
-        pro_path, sch_path, pcb_path = self._write_kicad_project_files(
+        pro_path, sch_path, pcb_path, _ko = self._write_kicad_project_files(
             slug, proj_dir, layout, {}, [], [], add_gnd_pour=False
         )
 
@@ -1672,8 +2096,8 @@ class VectorPCB:
         if combined_html:
             lines.append(f"- Combined Viewer Opened: {combined_html}")
         lines.append(
-            "Reminder: Review power trace widths (especially 5V/BEC rails), clearances, mounting holes, "
-            "and ESP32 Wi-Fi antenna keepout area in KiCad before ordering."
+            "Reminder: Verify physical ESP32 row width (25.4mm wide vs 22.86mm narrow), "
+            "component polarity, and clearances in KiCad before ordering."
         )
         return "\n".join(lines)
 
@@ -1699,9 +2123,13 @@ if __name__ == "__main__":
     print("Detected Preview Viewer:", pcb.viewer_browser or "Windows Default")
     print("KiCad Version:", pcb.get_version())
 
+    # Hardware-hardened Quad_FC_Shield:
+    # - PWM1..4 on clean non-strapping, non-boot-glitch GPIOs (D25, D26, D27, D13)
+    # - J7 (5V_BEC_IN) feeds 5V alone; ESC M1..M4 pin 2 left NC to prevent BEC fighting
+    # - Automatic RF copper keepout under ESP32 antenna + 0.80mm power traces
     quad_fc_blueprint = {
         "board_width_mm": 74.0,
-        "board_height_mm": 54.0,
+        "board_height_mm": 56.0,
         "mounting_holes": True,
         "components": [
             {
@@ -1723,7 +2151,7 @@ if __name__ == "__main__":
                     "14": "GND", "15": "5V", "16": "3V3", "17": "GND",
                     "21": "CRSF_RX", "22": "CRSF_TX",
                     "26": "SDA", "29": "SCL",
-                    "11": "PWM1", "12": "PWM2", "13": "PWM3", "10": "PWM4",
+                    "8": "PWM1", "9": "PWM2", "10": "PWM3", "13": "PWM4",
                 },
             },
             {
@@ -1741,40 +2169,40 @@ if __name__ == "__main__":
                 "value": "ESC_M1",
                 "footprint": "header_1x3",
                 "x_mm": 10.16,
-                "y_mm": 43.18,
+                "y_mm": 45.72,
                 "rotation": 0,
-                "pin_names": {"1": "SIG", "2": "5V", "3": "GND"},
-                "nets": {"1": "PWM1", "2": "5V", "3": "GND"},
+                "pin_names": {"1": "SIG", "2": "5V_NC", "3": "GND"},
+                "nets": {"1": "PWM1", "3": "GND"},
             },
             {
                 "ref": "J3",
                 "value": "ESC_M2",
                 "footprint": "header_1x3",
                 "x_mm": 22.86,
-                "y_mm": 43.18,
+                "y_mm": 45.72,
                 "rotation": 0,
-                "pin_names": {"1": "SIG", "2": "5V", "3": "GND"},
-                "nets": {"1": "PWM2", "2": "5V", "3": "GND"},
+                "pin_names": {"1": "SIG", "2": "5V_NC", "3": "GND"},
+                "nets": {"1": "PWM2", "3": "GND"},
             },
             {
                 "ref": "J4",
                 "value": "ESC_M3",
                 "footprint": "header_1x3",
                 "x_mm": 35.56,
-                "y_mm": 43.18,
+                "y_mm": 45.72,
                 "rotation": 0,
-                "pin_names": {"1": "SIG", "2": "5V", "3": "GND"},
-                "nets": {"1": "PWM3", "2": "5V", "3": "GND"},
+                "pin_names": {"1": "SIG", "2": "5V_NC", "3": "GND"},
+                "nets": {"1": "PWM3", "3": "GND"},
             },
             {
                 "ref": "J5",
                 "value": "ESC_M4",
                 "footprint": "header_1x3",
                 "x_mm": 48.26,
-                "y_mm": 43.18,
+                "y_mm": 45.72,
                 "rotation": 0,
-                "pin_names": {"1": "SIG", "2": "5V", "3": "GND"},
-                "nets": {"1": "PWM4", "2": "5V", "3": "GND"},
+                "pin_names": {"1": "SIG", "2": "5V_NC", "3": "GND"},
+                "nets": {"1": "PWM4", "3": "GND"},
             },
             {
                 "ref": "J6",
@@ -1791,7 +2219,7 @@ if __name__ == "__main__":
                 "value": "5V_BEC_IN",
                 "footprint": "terminal_2pin",
                 "x_mm": 58.42,
-                "y_mm": 38.1,
+                "y_mm": 40.64,
                 "rotation": 0,
                 "pin_names": {"1": "5V", "2": "GND"},
                 "nets": {"1": "5V", "2": "GND"},
@@ -1800,8 +2228,8 @@ if __name__ == "__main__":
                 "ref": "R1",
                 "value": "330R",
                 "footprint": "resistor_tht",
-                "x_mm": 22.86,
-                "y_mm": 17.78,
+                "x_mm": 12.70,
+                "y_mm": 38.10,
                 "rotation": 0,
                 "pin_names": {"1": "1", "2": "2"},
                 "nets": {"1": "5V", "2": "LED_A"},
@@ -1810,8 +2238,8 @@ if __name__ == "__main__":
                 "ref": "D1",
                 "value": "PWR_LED",
                 "footprint": "led_tht",
-                "x_mm": 35.56,
-                "y_mm": 17.78,
+                "x_mm": 27.94,
+                "y_mm": 38.10,
                 "rotation": 0,
                 "pin_names": {"1": "A", "2": "K"},
                 "nets": {"1": "LED_A", "2": "GND"},
@@ -1820,8 +2248,8 @@ if __name__ == "__main__":
                 "ref": "C1",
                 "value": "100uF",
                 "footprint": "capacitor_tht",
-                "x_mm": 22.86,
-                "y_mm": 25.4,
+                "x_mm": 38.10,
+                "y_mm": 38.10,
                 "rotation": 0,
                 "pin_names": {"1": "+", "2": "-"},
                 "nets": {"1": "5V", "2": "GND"},
@@ -1829,7 +2257,7 @@ if __name__ == "__main__":
         ],
     }
 
-    print("\n--- Building Populated Quad_FC_Shield (GND Pour + Top/Bottom 3D Preview) ---")
+    print("\n--- Building Hardware-Hardened Quad_FC_Shield ---")
     print(pcb.design_board(
         project_name="Quad_FC_Shield",
         blueprint=quad_fc_blueprint,
