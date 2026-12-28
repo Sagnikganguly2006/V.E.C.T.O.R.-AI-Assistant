@@ -48,6 +48,7 @@ flowchart LR
 | **Web & Live Info** | `vector_media.py`<br>`vector_fetchers.py` | Live **Tavily** web search, direct URL/browser launch, **YouTube** playback, **OpenWeather** forecasts, Google News RSS headlines, stock/crypto prices, and date/time | 🟢 Auto backup |
 | **Desktop & Web Agents** | `vector_agent.py`<br>`vector_browser.py` | **Desktop agent** looks at your screen, clicks/types, and checks its own work in any open app. **Playwright browser agent** works inside sites and web simulators (Falstad CircuitJS, Wokwi, Google Slides, Notion, GitHub). Both pause to ask you when unsure and resume cleanly | 🟡 Stop anytime |
 | **Engineering Add-Ons** *(optional)* | `vector_spice.py`<br>`vector_pcb.py` | **LTspice (`PyLTSpice`):** runs `.tran`, `.ac` Bode, `.step temp`, and `.noise` locally and opens clean `matplotlib` plots.<br>**KiCad 10:** turns a spoken board idea into a schematic, 2-layer auto-routed PCB, filled `GND` copper pours, ERC/DRC checks, Gerber/drill ZIP, BOM CSV, and Top/Bottom 3D preview | 🟢 Inspect before ordering |
+`vector_pcb.py` enforces ESP32 pin safety, 3V3 analog guards, KY-023 joystick pinouts, always-on power LEDs, multi-BEC isolation, NC stripping, RF antenna keepouts, 0.80 mm power traces, and 503/429 retry backoff|
 
 ---
 
@@ -63,6 +64,12 @@ No buzzwords—just why each part is built the way it is:
 | **Safe Folders & Clean Exits** | `pathlib` checks the exact path before touching any file and blocks everything outside your safe folders. Starting a desktop loop automatically stops any browser loop so two agents never fight over your mouse, and exit hooks shut down listeners, browsers, and SQLite cleanly. |
 | **Smart Backups & Fuzzy Names** | If one search or AI model hits a limit, a backup takes over. Fuzzy matching opens the right app even if you say a nickname or slur a word. |
 | **Real Math for Circuits & PCBs** | AI is great at planning parts and nets, not exact coordinates or physics. So **LTspice** solves the actual circuit equations, and Python builds KiCad files on a `2.54 mm` grid with unprefixed schematic sub-symbols, a full `1.6 mm` FR4 stackup (for 3D rendering), and an **8-cell safety ring** around large square pads (`2.2 mm` pad + `0.35 mm` diagonal track leaves only `0.0654 mm` gap, which breaks KiCad's `0.20 mm` rule). Ground pours on `F.Cu` + `B.Cu` use `0.30 mm` clearance + thermal-relief spokes and are filled using KiCad's own `python.exe` (`pcbnew.ZONE_FILLER`). |
+
+
+### PCB Hardware Safety & Reliability (`vector_pcb.py`)
+- **Net & NC Hygiene:** Validates blueprints before layout (up to 2 auto-repair retries for 1-pin dangling nets) and strips `NC`, `N/C`, and `NC_1` tokens into isolated `(no_connect)` pads while preserving real nets like `RELAY_NC`.
+- **ESP32 Pin & 3.3V Guards:** Enforces `3V3` joystick/sensor power, `ADC1` analog pins for Wi-Fi/ESP-NOW, standard `KY-023` 5-pin ordering (`1=GND, 2=3V3, 3=VRX, 4=VRY, 5=SW` or omitted), always-on power LEDs, multi-BEC `5V` isolation, and intentional-use limits on `GPIO6`–`GPIO11`, strapping/glitch pins, and `UART0`.
+- **Footprints, Copper & API Retries:** Supports `esp32_30pin` (`25.4 mm`) and `esp32_30pin_narrow` (`22.86 mm`), tapered `0.80 mm` / `0.42 mm` power rails, `F.Cu` + `B.Cu` `GND` pours with RF antenna keepouts, `503`/`429` retry backoff (`2s`/`4s`), and the `_3d_preview` dual-side viewer.
 
 ---
 
