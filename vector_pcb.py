@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import uuid
 import zipfile
 from dotenv import load_dotenv
@@ -17,6 +18,11 @@ load_dotenv()
 
 GRID_MM = 2.54
 ROUTE_GRID_MM = 1.27
+
+NC_NET_TOKENS = {
+    "nc", "n/c", "n.c.", "dnc", "none", "null", "open",
+    "unconnected", "unused", "no_connect", "noconnect", "-",
+}
 
 # ==========================================================
 # ESP32 HARDWARE PIN SAFETY RULES (30-PIN & 38-PIN DEVKITS)
@@ -56,6 +62,26 @@ def _load_model_list(env_key: str, default_csv: str) -> list:
     return models or [m.strip() for m in default_csv.split(",") if m.strip()]
 
 
+def _is_nc_net(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low or low in NC_NET_TOKENS:
+        return True
+    if re.match(r"^(nc|n/c|dnc)[\s_\-]?\d+$", low):
+        return True
+    return False
+
+
+def _clean_nets_map(raw_nets) -> dict:
+    cleaned = {}
+    for k, v in (raw_nets or {}).items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if not ks or _is_nc_net(vs):
+            continue
+        cleaned[ks] = vs
+    return cleaned
+
+
 def _snap(val: float, step: float = GRID_MM) -> float:
     return round(round(val / step) * step, 3)
 
@@ -82,9 +108,10 @@ def _seg_dist_to_pt(sx: float, sy: float, ex: float, ey: float, px: float, py: f
 class VectorPCB:
     """
     Offline KiCad 10 schematic & PCB design engine powered by Gemini + kicad-cli.
-    Enforces ESP32 pin safety & multi-BEC isolation rules, snaps footprints to 2.54mm,
-    auto-routes 2-layer copper with tapered 0.80mm/0.42mm power traces, carves ESP32
-    antenna keepouts out of filled F.Cu/B.Cu GND pours, runs ERC/DRC, exports Gerbers + BOM,
+    Enforces ESP32 pin safety, 3.3V analog protection, standard joystick/LED pinouts,
+    NC net stripping, and multi-BEC isolation rules; snaps footprints to 2.54mm;
+    auto-routes 2-layer copper with tapered 0.80mm/0.42mm power traces; carves ESP32
+    antenna keepouts out of filled F.Cu/B.Cu GND pours; runs ERC/DRC; exports Gerbers + BOM;
     and opens a side-by-side Top + Bottom 3D preview.
     """
 
@@ -406,38 +433,52 @@ class VectorPCB:
     def _query_llm_json(self, prompt: str, system_instruction: str) -> dict:
         if not self.client:
             raise RuntimeError("GEMINI_API_KEY missing in .env.")
+        transient_markers = (
+            "503", "unavailable", "high demand", "overloaded",
+            "429", "resource_exhausted", "rate limit", "timed out", "timeout",
+        )
         last_err = None
         for model_name in self.models:
-            try:
-                resp = self.client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.12,
-                    ),
-                )
-                raw = (resp.text or "").strip()
-                fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw)
-                if fenced:
-                    raw = fenced.group(1)
-                else:
-                    brace = re.search(r"(\{[\s\S]*\})", raw)
-                    if brace:
-                        raw = brace.group(1)
-                return json.loads(raw)
-            except Exception as err:
-                last_err = err
-                continue
+            for retry_idx in range(3):
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.12,
+                        ),
+                    )
+                    raw = (resp.text or "").strip()
+                    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw)
+                    if fenced:
+                        raw = fenced.group(1)
+                    else:
+                        brace = re.search(r"(\{[\s\S]*\})", raw)
+                        if brace:
+                            raw = brace.group(1)
+                    return json.loads(raw)
+                except Exception as err:
+                    last_err = err
+                    err_low = str(err).lower()
+                    is_transient = any(tok in err_low for tok in transient_markers)
+                    if is_transient and retry_idx < 2:
+                        wait_s = 2 * (retry_idx + 1)
+                        if self.senses:
+                            self.senses.speak(f"Model {model_name} busy (503/rate spike); retrying in {wait_s}s...")
+                        time.sleep(wait_s)
+                        continue
+                    break
         raise RuntimeError(f"All PCB blueprint models failed: {last_err}")
 
-    def _validate_blueprint(self, blueprint: dict) -> list:
+    def _validate_blueprint(self, blueprint: dict, goal: str = "") -> list:
         issues = []
         comps = blueprint.get("components")
         if not isinstance(comps, list) or not comps:
             return ["Blueprint has no components list."]
 
-        power_names = {"gnd", "agnd", "dgnd", "pgnd", "5v", "3v3", "3.3v", "vcc", "vin", "vbat", "vdd"}
+        power_names = {"gnd", "agnd", "dgnd", "pgnd", "5v", "+5v", "3v3", "3.3v", "+3v3", "vcc", "vin", "vbat", "vdd"}
+        five_v_names = {"5v", "+5v", "vin", "vbat", "vcc_5v"}
         net_endpoints = {}
         two_pin_types = {
             "resistor", "resistor_tht", "r_tht",
@@ -450,15 +491,17 @@ class VectorPCB:
 
         esc_5v_refs = []
         has_dedicated_5v_in = False
+        esp32_refs = set()
+        parsed_comps = []
 
-        # Pass 1: Structural checks & endpoint gathering
+        # Pass 1: Structural checks & endpoint gathering (auto-strips NC placeholders)
         for idx, comp in enumerate(comps):
             ref = str(comp.get("ref") or f"U{idx + 1}").strip()
             val = str(comp.get("value") or "").strip()
             fp = str(comp.get("footprint") or "header_1x2").strip().lower()
             geom = self._build_footprint_geometry(fp, 0)
             valid_pins = {p["num"] for p in geom["pads"]}
-            nets = {str(k).strip(): str(v).strip() for k, v in (comp.get("nets") or {}).items() if str(v).strip()}
+            nets = _clean_nets_map(comp.get("nets"))
 
             bad_pins = [p for p in nets if p not in valid_pins]
             if bad_pins:
@@ -467,6 +510,11 @@ class VectorPCB:
             valid_connected = {p: n for p, n in nets.items() if p in valid_pins}
             for p, n in valid_connected.items():
                 net_endpoints.setdefault(n, []).append((ref, fp, val, p))
+
+            if fp.startswith("esp32"):
+                esp32_refs.add(ref)
+
+            parsed_comps.append((ref, val, fp, valid_connected))
 
             if fp in two_pin_types and len(valid_connected) < 2:
                 issues.append(f"{ref} ({fp}) has only {len(valid_connected)} wired pin(s); both pins 1 and 2 must be assigned to nets.")
@@ -480,9 +528,9 @@ class VectorPCB:
 
             tag_u = f"{ref} {val}".upper()
             if any(k in tag_u for k in ("BEC", "5V_IN", "PWR_IN", "POWER_IN")) or fp in ("terminal_2pin", "screw_2pin", "power_2pin"):
-                if any(n.lower() in ("5v", "vin", "vcc") for n in valid_connected.values()):
+                if any(n.lower() in ("5v", "+5v", "vin", "vcc") for n in valid_connected.values()):
                     has_dedicated_5v_in = True
-            if "ESC" in tag_u and any(n.lower() in ("5v", "vcc") for n in valid_connected.values()):
+            if "ESC" in tag_u and any(n.lower() in ("5v", "+5v", "vcc") for n in valid_connected.values()):
                 esc_5v_refs.append(ref)
 
         # Multi-BEC short prevention
@@ -507,14 +555,97 @@ class VectorPCB:
                 f"Every net MUST appear with the EXACT same name on at least 2 pins, or be removed if unused."
             )
 
-        # Pass 2: ESP32-specific pin safety enforcement (restricted pins allowed ONLY for their exact intentional use cases)
+        # Pass 2: 3.3V ESP32 signal guard + standard KY-023 joystick pinout + always-on power LED check
+        if esp32_refs:
+            analog_3v3_keywords = ("VRX", "VRY", "JOY", "POT", "ADC", "ANALOG", "NTC", "MPU", "GY-521", "BMP", "BME", "OLED", "NRF24", "SSD1306")
+            five_v_ok_modules = ("ELRS", "CRSF", "GPS", "ESC", "SERVO", "RELAY", "BUZZ", "BEC", "REG", "7805", "STEP", "MOTOR")
+
+            for ref, val, fp, c_nets in parsed_comps:
+                if ref in esp32_refs:
+                    continue
+                tag_u = f"{ref} {val}".upper()
+                esp_sig_nets = [
+                    n for n in c_nets.values()
+                    if n.lower() not in power_names and any(ep[0] in esp32_refs for ep in net_endpoints.get(n, []))
+                ]
+                powered_by_5v = any(n.lower() in five_v_names for n in c_nets.values())
+                is_analog_or_3v3 = (
+                    any(k in tag_u for k in analog_3v3_keywords)
+                    or any(any(k in n.upper() for k in ("VRX", "VRY", "JOY", "POT", "ADC", "ANALOG", "_X", "_Y")) for n in esp_sig_nets)
+                )
+                is_5v_ok = any(k in tag_u for k in five_v_ok_modules)
+
+                if powered_by_5v and esp_sig_nets and is_analog_or_3v3 and not is_5v_ok:
+                    issues.append(
+                        f"{ref} ({val or fp}) feeds 3.3V/analog signals ({', '.join(esp_sig_nets[:3])}) straight into ESP32 "
+                        f"but is powered from 5V — ESP32 inputs are 3.3V max! Power {ref} from '3V3' instead of '5V'."
+                    )
+
+                # Standard 5-pin PS2 joystick (KY-023): 1=GND, 2=3V3, 3=VRX, 4=VRY, 5=SW (GPIO or omitted)
+                is_5pin_joy = fp == "header_1x5" and (
+                    "JOY" in tag_u
+                    or any(any(k in n.upper() for k in ("VRX", "VRY", "JOY", "_X", "_Y")) for n in c_nets.values())
+                )
+                if is_5pin_joy:
+                    p1 = c_nets.get("1", "").lower()
+                    p2 = c_nets.get("2", "").lower()
+                    p5 = c_nets.get("5", "").lower()
+                    if p1 in ("5v", "+5v", "3v3", "3.3v", "+3v3", "vcc", "vin") and p2 in ("gnd", "agnd", "dgnd"):
+                        issues.append(
+                            f"{ref} (5-pin PS2 joystick) has reversed power pins (Pin 1='{c_nets.get('1')}', Pin 2='{c_nets.get('2')}'). "
+                            f"Use standard KY-023 pinout: Pin 1=GND, Pin 2=3V3, Pin 3=VRX, Pin 4=VRY, Pin 5=SW (safe GPIO or omit)."
+                        )
+                    if p5 in power_names:
+                        issues.append(
+                            f"{ref} pin 5 (joystick SW click button) is shorted to '{c_nets.get('5')}'. "
+                            f"Wire Pin 5 to a safe ESP32 GPIO (e.g. D18/D19) or omit Pin 5 from nets."
+                        )
+
+        # Always-on power LED check (must connect to 3V3/5V rail -> resistor -> LED -> GND, not a GPIO)
+        goal_low = (goal or "").lower()
+        wants_power_led = (
+            ("power led" in goal_low or "pwr led" in goal_low)
+            and "status led" not in goal_low
+            and "gpio led" not in goal_low
+        )
+        led_comps = [item for item in parsed_comps if item[2] in ("led", "led_tht")]
+        res_by_ref = {ref: c_nets for ref, _v, fp, c_nets in parsed_comps if fp in ("resistor", "resistor_tht", "r_tht")}
+
+        for ref, val, _fp, c_nets in led_comps:
+            tag_u = f"{ref} {val}".upper()
+            is_pwr_led = ("PWR" in tag_u or "POWER" in tag_u) or (wants_power_led and len(led_comps) == 1)
+            if not is_pwr_led or not esp32_refs:
+                continue
+            for net_name in c_nets.values():
+                if net_name.lower() in power_names:
+                    continue
+                peers = [ep for ep in net_endpoints.get(net_name, []) if ep[0] != ref]
+                if any(ep[0] in esp32_refs for ep in peers):
+                    issues.append(
+                        f"Power LED {ref} is connected to ESP32 GPIO net '{net_name}' instead of a power rail. "
+                        f"Wire an always-on power LED directly across '3V3' (or '5V') -> resistor -> {ref} -> 'GND'."
+                    )
+                    break
+                for ep in peers:
+                    r_ref = ep[0]
+                    if r_ref in res_by_ref:
+                        other_nets = [rn for rn in res_by_ref[r_ref].values() if rn != net_name]
+                        for onet in other_nets:
+                            if onet.lower() not in power_names and any(oe[0] in esp32_refs for oe in net_endpoints.get(onet, [])):
+                                issues.append(
+                                    f"Power LED {ref} (via {r_ref}) is wired to ESP32 GPIO net '{onet}' instead of a power rail. "
+                                    f"Wire an always-on power LED directly from '3V3' (or '5V') -> {r_ref} -> {ref} -> 'GND'."
+                                )
+                                break
+
+        # Pass 3: ESP32-specific pin safety enforcement (restricted pins allowed ONLY for intentional use cases)
         for comp in comps:
             ref = str(comp.get("ref") or "U1").strip()
             fp = str(comp.get("footprint") or "").strip().lower()
             if not fp.startswith("esp32"):
                 continue
             pin_map = ESP32_38PIN_TO_GPIO if "38" in fp else ESP32_30PIN_TO_GPIO
-            nets = {str(k).strip(): str(v).strip() for k, v in (comp.get("nets") or {}).items() if str(v).strip()}
+            nets = _clean_nets_map(comp.get("nets"))
 
             for pnum, net_name in nets.items():
                 gpio = pin_map.get(pnum, "")
@@ -550,7 +681,7 @@ class VectorPCB:
                 is_led = ("led_tht" in peer_fps or "LED" in net_u or "LED" in peer_tags) and not is_motor_or_esc
                 is_output = is_motor_or_esc or is_led or any(k in net_u for k in ("TX", "MOSI", "SCK", "CLK", "SCL", "CS"))
                 is_analog = (
-                    any(k in net_u for k in ("VRX", "VRY", "JOY", "ADC", "POT", "ANALOG", "VBAT_SENSE", "NTC"))
+                    any(k in net_u for k in ("VRX", "VRY", "JOY", "ADC", "POT", "ANALOG", "VBAT_SENSE", "NTC", "_X", "_Y"))
                     and not net_u.endswith("_SW")
                     and "BTN" not in net_u
                 )
@@ -626,7 +757,7 @@ class VectorPCB:
             '      "y_mm": 8,\n'
             '      "rotation": 90,\n'
             '      "pin_names": {"1": "EN", "2": "VP"},\n'
-            '      "nets": {"14": "GND", "15": "5V", "4": "JOY1_X", "5": "JOY1_Y"}\n'
+            '      "nets": {"14": "GND", "16": "3V3", "4": "JOY1_X", "5": "JOY1_Y"}\n'
             "    }\n"
             "  ]\n"
             "}\n\n"
@@ -639,18 +770,23 @@ class VectorPCB:
             "- resistor_tht, capacitor_tht, led_tht, diode_tht, button_tht\n"
             "- terminal_2pin, terminal_3pin, to220, dip_8, dip_14, dip_16\n\n"
             "CRITICAL HARDWARE & WIRING RULES (STRICTLY VALIDATED BY CODE):\n"
-            "1. ZERO DANGLING NETS: Every single net name MUST appear identically on at least 2 pins. NEVER leave unused labels on U1.\n"
+            "1. ZERO DANGLING NETS & NO FAKE 'NC' NETS: Every single net name MUST appear identically on at least 2 pins. NEVER leave unused labels on U1, and NEVER write 'NC', 'NONE', or 'UNCONNECTED' in 'nets' — simply omit unconnected pins from 'nets'.\n"
             "2. WIRE EVERY PERIPHERAL COMPLETELY: Every 2-pin part must wire BOTH pins 1 & 2. Every joystick/sensor header must wire power, GND, and signal pins.\n"
-            "3. ESP32 PIN SAFETY & INTENTIONAL USE CASES (MANDATORY):\n"
-            "   - SPI FLASH BUS PINS GPIO6-11 (38-pin): Reserve GPIO6(CLK), GPIO7(SD0), GPIO8(SD1), GPIO9(SD2), GPIO10(SD3) STRICTLY for shared external SPI Flash/PSRAM expansion or direct flash programming/test headers; reserve GPIO11(Flash CS) STRICTLY for direct flash programming/test headers (an external Flash/PSRAM must use a separate CS pin). Never attach ESCs, buttons, LEDs, joysticks, I2C, or UART here.\n"
+            "3. ESP32 3.3V SIGNAL PROTECTION & STANDARD MODULE PINOUTS (MANDATORY):\n"
+            "   - ALL ESP32 pins are 3.3V MAX. Power all analog joysticks, potentiometers, MPU6050/BMP280/OLED/NRF24 sensors from '3V3' — NEVER '5V'.\n"
+            "   - Standard 5-pin PS2 joystick (KY-023) pinout: Pin 1='GND', Pin 2='3V3', Pin 3='JOYx_X', Pin 4='JOYx_Y', Pin 5='JOYx_SW' (wire Pin 5 to a safe ESP32 GPIO or omit Pin 5 from 'nets'; NEVER tie Pin 5 to GND/5V or 'NC').\n"
+            "   - Standard 8-pin MPU6050 (GY-521) pinout: Pin 1='3V3', Pin 2='GND', Pin 3='SCL', Pin 4='SDA'.\n"
+            "   - ALWAYS-ON POWER LED: When asked for a 'power LED', wire it directly across the power rail ('3V3' or '5V') -> current-limiting resistor -> LED anode -> LED cathode -> 'GND' (NOT to an ESP32 GPIO pin).\n"
+            "4. ESP32 PIN SAFETY & INTENTIONAL USE CASES (MANDATORY):\n"
+            "   - SPI FLASH BUS PINS GPIO6-11 (38-pin): Reserve GPIO6(CLK), GPIO7(SD0), GPIO8(SD1), GPIO9(SD2), GPIO10(SD3) STRICTLY for shared external SPI Flash/PSRAM expansion or direct flash programming/test headers; reserve GPIO11(Flash CS) STRICTLY for direct flash programming/test headers. Never attach ESCs, buttons, LEDs, joysticks, I2C, or UART here.\n"
             "   - BOOT STRAPPING PINS: Reserve GPIO0 for BOOT buttons only, GPIO2 for status LEDs only, and avoid GPIO12 (pin 12) for ESCs, pull-ups, or general I/O.\n"
-            "   - BOOT-GLITCH PINS: Never use GPIO5 (pin 23), GPIO14 (pin 11), or GPIO15 (pin 18) for ESCs, motors, or relays (fine for SPI CS/CLK or harmless digital I/O).\n"
+            "   - BOOT-GLITCH PINS: Never use GPIO5 (pin 23), GPIO14 (pin 11), or GPIO15 (pin 18) for ESCs, motors, or relays.\n"
             "   - USB SERIAL UART0 (pin 27=RX0, pin 28=TX0): Reserve for USB programming/debug headers only; use UART2 (pin 21=RX2, pin 22=TX2) for receivers/GPS.\n"
             "   - INPUT-ONLY PINS (2=VP/36, 3=VN/39, 4=D34, 5=D35): Cannot drive outputs/PWM/LEDs and have NO internal pull-ups — use strictly for analog ADC1 inputs (joysticks/sensors).\n"
             "   - ANALOG + WI-FI RULE: Connect ALL analog inputs (VRX, VRY, POT, battery sense) ONLY to ADC1 pins (2=VP, 3=VN, 4=D34, 5=D35, 6=D32, 7=D33), NEVER ADC2.\n"
             "   - SAFEST EVERYDAY DIGITAL/PWM/BUTTON PINS: D25(8), D26(9), D27(10), D13(13), D4(20), RX2(21), TX2(22), D18(24), D19(25), D21(26), D22(29), D23(30), D32(6), D33(7).\n"
-            "4. MULTI-BEC ESC SAFETY: Never tie multiple ESC 5V BEC pins together. If a dedicated 5V_BEC_IN terminal exists, leave pin 2 (5V) unconnected on ALL ESC headers (connect only SIG + GND). Otherwise connect 5V on ONLY ONE ESC.\n"
-            "5. Keep x_mm and y_mm >= 8mm from edges and space components cleanly. For landscape boards (width > height), rotation=90 lays ESP32 horizontally."
+            "5. MULTI-BEC ESC SAFETY: Never tie multiple ESC 5V BEC pins together. If a dedicated 5V_BEC_IN terminal exists, omit pin 2 (5V) on ALL ESC headers (connect only SIG + GND). Otherwise connect 5V on ONLY ONE ESC.\n"
+            "6. Keep x_mm and y_mm >= 8mm from edges and space components cleanly. For landscape boards (width > height), rotation=90 lays ESP32 horizontally."
         )
         size_hint = ""
         if width_mm > 0 and height_mm > 0:
@@ -660,7 +796,7 @@ class VectorPCB:
         blueprint = self._query_llm_json(prompt, system_instruction)
 
         for _attempt in range(2):
-            issues = self._validate_blueprint(blueprint)
+            issues = self._validate_blueprint(blueprint, goal=goal)
             if not issues:
                 break
             if self.senses:
@@ -669,11 +805,12 @@ class VectorPCB:
                 f"Fix ALL hardware and wiring errors in this PCB blueprint JSON for goal: {goal}{size_hint}\n\n"
                 f"CURRENT BROKEN JSON:\n{json.dumps(blueprint, indent=2)}\n\n"
                 f"VALIDATION ERRORS TO FIX:\n- " + "\n- ".join(issues) + "\n\n"
-                f"Return ONLY the corrected raw JSON obeying every ESP32 pin safety, BEC isolation, and zero-dangling-net rule."
+                f"Return ONLY the corrected raw JSON obeying every ESP32 pin safety, 3.3V analog, KY-023 pinout, "
+                f"always-on power LED, BEC isolation, and zero-dangling-net rule (omit unused pins instead of 'NC')."
             )
             try:
                 candidate = self._query_llm_json(repair_prompt, system_instruction)
-                if len(self._validate_blueprint(candidate)) <= len(issues):
+                if len(self._validate_blueprint(candidate, goal=goal)) <= len(issues):
                     blueprint = candidate
             except Exception:
                 break
@@ -767,7 +904,7 @@ class VectorPCB:
                 wx, wy, box = spot
 
             occupied_boxes.append(box)
-            nets_map = {str(k): str(v).strip() for k, v in (comp.get("nets") or {}).items() if str(v).strip()}
+            nets_map = _clean_nets_map(comp.get("nets"))
             pin_names = {str(k): str(v).strip() for k, v in (comp.get("pin_names") or {}).items()}
             placed.append({
                 "idx": idx,
@@ -968,7 +1105,7 @@ class VectorPCB:
         total_links = 0
 
         id_to_name = {v: k for k, v in net_name_to_id.items()}
-        power_keywords = ("gnd", "agnd", "dgnd", "pgnd", "5v", "3v3", "3.3v", "vcc", "vin", "vbat", "vdd")
+        power_keywords = ("gnd", "agnd", "dgnd", "pgnd", "5v", "+5v", "3v3", "3.3v", "+3v3", "vcc", "vin", "vbat", "vdd")
         net_order = sorted(
             [nid for nid, plist in net_pads.items() if len(plist) >= 2],
             key=lambda nid: (1 if id_to_name.get(nid, "").lower() in power_keywords else 0, len(net_pads[nid])),
@@ -1413,7 +1550,7 @@ class VectorPCB:
             f'(kicad_sch\n'
             f'  (version 20231120)\n'
             f'  (generator "vector_pcb")\n'
-            f'  (generator_version "2.6")\n'
+            f'  (generator_version "2.8")\n'
             f'  (uuid "{root_sch_uuid}")\n'
             f'  (paper "A4")\n'
             f'  (title_block\n'
@@ -1556,7 +1693,7 @@ class VectorPCB:
             '(kicad_pcb\n'
             '  (version 20240108)\n'
             '  (generator "vector_pcb")\n'
-            '  (generator_version "2.6")\n'
+            '  (generator_version "2.8")\n'
             '  (general\n'
             '    (thickness 1.6)\n'
             '    (legacy_teardrops no)\n'
@@ -1777,7 +1914,7 @@ class VectorPCB:
             except Exception as e:
                 return f"Failed to generate PCB blueprint: {e}"
 
-        hw_issues = self._validate_blueprint(blueprint)
+        hw_issues = self._validate_blueprint(blueprint, goal=clean_goal)
         layout = self._layout_components(blueprint, forced_w=board_width_mm, forced_h=board_height_mm)
         dangling_nets = self._find_dangling_nets_in_layout(layout)
 
@@ -1848,7 +1985,7 @@ class VectorPCB:
         if hw_issues:
             hw_check_line = f"- Hardware Safety WARNING ({len(hw_issues)}): " + " | ".join(hw_issues[:3])
         else:
-            hw_check_line = "- Hardware Safety: Clean (ESP32 pin rules, BEC isolation, & 0 dangling nets verified)"
+            hw_check_line = "- Hardware Safety: Clean (ESP32 pins, 3.3V analog guard, BEC isolation, & 0 dangling nets verified)"
 
         net_check_line = (
             f"- Net Check WARNING: {len(dangling_nets)} dangling 1-pin net(s) ({', '.join(dangling_nets[:10])})"
@@ -2125,7 +2262,7 @@ if __name__ == "__main__":
 
     # Hardware-hardened Quad_FC_Shield:
     # - PWM1..4 on clean non-strapping, non-boot-glitch GPIOs (D25, D26, D27, D13)
-    # - J7 (5V_BEC_IN) feeds 5V alone; ESC M1..M4 pin 2 left NC to prevent BEC fighting
+    # - J7 (5V_BEC_IN) feeds 5V alone; ESC M1..M4 pin 2 omitted to prevent BEC fighting
     # - Automatic RF copper keepout under ESP32 antenna + 0.80mm power traces
     quad_fc_blueprint = {
         "board_width_mm": 74.0,
